@@ -1,0 +1,731 @@
+"""The case engine: one workflow for every deployment mode.
+
+    create_case -> add_document -> process -> review / decide / dispose
+                -> build (verify) -> approve -> artifact -> restore -> delete
+
+Everything it needs is passed in. It opens no connection, reads no
+environment variable, and writes only through the injected store.
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import secrets
+import tempfile
+import threading
+from pathlib import Path
+from typing import Callable, Iterable, Optional
+
+from . import identity as idn
+from . import normalize as nz
+from .access import LOCAL, Actor, require
+from .detect import _COMMON, Finding, Model, NameModel, detect
+from .errors import Cancelled, Conflict, DocAnonError, ModelError, NotAuthorized, NotFound, ReleaseBlocked
+from .ir import NEEDS_DECISION, Document, edited
+from .policy import KEEP, PROFILES, REMOVE, YEAR, Policy, coarsen_year
+from .release import SCHEMA, Signer, digest, iso, now, parse
+from .restore import Report, restore_document, restore_text
+from .tokens import TOKEN_RE, TYPES, make, new_hex
+from .verify import READY, Issue, issue, state_of, verify
+
+RECORDS = ("ir", "found", "lineage", "artifact", "draft")
+REASONS = {"public_information": "Already public", "not_personal": "Not personal information",
+           "needed_for_analysis": "Needed for the analysis and approved", "checked_against_source": "Checked against the source"}
+
+
+def _new(prefix: str) -> str:
+    return prefix + secrets.token_hex(16)
+
+
+class Engine:
+    def __init__(self, store, *, model: Optional[Model] = None, ner: Optional[NameModel] = None,
+                 reader: Optional[Callable] = None, limits=None, require_model: bool = True,
+                 profiles: Optional[dict[str, Policy]] = None, ocr_lang: str = "eng", release_days: int = 7):
+        from ..formats.limits import Limits
+        self.store, self.model, self.ner = store, model, ner
+        self.limits = limits or Limits()
+        self.require_model = require_model
+        self.profiles = {**PROFILES, **(profiles or {})}
+        self.ocr_lang, self.release_days = ocr_lang, release_days
+        self._reader = reader or self._read_here
+        self._locks: dict[str, threading.RLock] = {}
+        self._guard = threading.Lock()
+        self._cancel: set[tuple[str, str]] = set()
+
+    # ------------------------------------------------------------------ helpers
+
+    def _read_here(self, path: Path, name: str, progress=None) -> Document:
+        from ..formats.read import read
+        return read(path, name=name, limits=self.limits, ocr_lang=self.ocr_lang, progress=progress)
+
+    def _lock(self, cid: str) -> threading.RLock:
+        with self._guard:
+            return self._locks.setdefault(cid, threading.RLock())
+
+    def _case(self, cid: str, actor: Actor, action: str) -> dict:
+        case = self.store.get("case", cid) if isinstance(cid, str) and cid.startswith("c") and cid[1:].isalnum() else None
+        if case is None:
+            raise NotFound()
+        require(actor, action, case)
+        if parse(case["expires_at"]) <= now():
+            self._purge(case)
+            raise NotFound("this case has expired and was deleted", code="expired")
+        return case
+
+    def _save(self, case: dict, actor: Actor, event: str = "", **info) -> None:
+        if event:
+            case["audit"].append({"at": iso(now()), "by": actor.id, "event": event, **info})
+        self.store.put("case", case["id"], case, case["owner"])
+
+    def _put(self, kind: str, case: dict, rid: str, payload) -> None:
+        self.store.put(kind, rid, payload, case["owner"])
+
+    def _signer(self) -> Signer:
+        with self._guard:
+            k = self.store.get("system", "signing")
+            if k is None:
+                s = Signer()
+                self.store.put("system", "signing", {"private": s.private_b64()})
+                return s
+        return Signer(k["private"])
+
+    def public_key(self) -> str:
+        return self._signer().public_b64()
+
+    @staticmethod
+    def _doc(case: dict, did: str) -> dict:
+        d = case["docs"].get(did)
+        if d is None:
+            raise NotFound()
+        return d
+
+    # ------------------------------------------------------------------ cases
+
+    def create_case(self, profile: str = "general", *, actor: Actor = LOCAL, label: str = "",
+                    retention_days: Optional[int] = None) -> str:
+        require(actor, "create")
+        if profile not in self.profiles:
+            raise DocAnonError("unknown profile", code="invalid_request")
+        pol = self.profiles[profile]
+        days = min(retention_days or pol.retention_days, 365)
+        cid = _new("c")
+        case = {"id": cid, "owner": actor.id, "profile": profile, "label": label[:80], "created_at": iso(now()),
+                "expires_at": iso(now() + dt.timedelta(days=max(1, days))), "grants": {}, "docs": {}, "values": {},
+                "people": {}, "tokens": {}, "terms": [], "dispositions": [], "decisions": [], "audit": [], "rev": 0}
+        self._save(case, actor, "case_created")
+        return cid
+
+    def list_cases(self, *, actor: Actor = LOCAL) -> list[dict]:
+        out = []
+        for cid in self.store.ids("case"):
+            try:
+                c = self.store.get("case", cid)
+                require(actor, "read", c)
+            except DocAnonError:
+                continue
+            out.append(self._summary(c))
+        return sorted(out, key=lambda c: c["created_at"], reverse=True)
+
+    def _summary(self, c: dict) -> dict:
+        return {"id": c["id"], "label": c["label"], "profile": c["profile"], "created_at": c["created_at"],
+                "expires_at": c["expires_at"], "local_only": self.profiles[c["profile"]].local_only,
+                "documents": [{"id": k, **{x: d.get(x) for x in ("label", "status", "error", "state", "progress", "release", "targets",
+                                                                 "source_type")}} for k, d in c["docs"].items()]}
+
+    def case(self, cid: str, *, actor: Actor = LOCAL) -> dict:
+        return self._summary(self._case(cid, actor, "read"))
+
+    def grant(self, cid: str, user: str, actions: Iterable[str], *, actor: Actor = LOCAL) -> None:
+        with self._lock(cid):
+            c = self._case(cid, actor, "delete")
+            if c["owner"] != actor.id:
+                raise NotAuthorized()
+            acts = sorted(set(actions))
+            if not set(acts) <= {"read", "review", "approve", "release", "restore"}:
+                raise DocAnonError("unknown permission", code="invalid_request")
+            if acts:
+                c["grants"][user] = acts
+            else:
+                c["grants"].pop(user, None)
+            self._save(c, actor, "grant_changed", actions=acts)
+
+    def delete_case(self, cid: str, *, actor: Actor = LOCAL) -> None:
+        with self._lock(cid):
+            c = self.store.get("case", cid) if cid.startswith("c") else None
+            if c is None:
+                raise NotFound()
+            if not (actor.may("purge") and "administrator" in actor.roles):
+                require(actor, "delete", c)
+            for did in c["docs"]:
+                self._cancel.add((cid, did))
+            self._purge(c)
+
+    def _purge(self, c: dict) -> None:
+        for did, d in c["docs"].items():
+            for k in RECORDS:
+                self.store.delete(k, did)
+        self.store.delete("case", c["id"])
+
+    def expire(self) -> int:
+        """Delete every case past its date. Run at start and on a timer."""
+        n = 0
+        for cid in self.store.ids("case"):
+            c = self.store.get("case", cid)
+            if c and parse(c["expires_at"]) <= now():
+                with self._lock(cid):
+                    self._purge(c)
+                n += 1
+        return n
+
+    def recover(self) -> int:
+        """At start: a job that was running when the process died is failed, not
+        left half-done. The upload is gone, so the file has to be added again."""
+        n = 0
+        for cid in self.store.ids("case"):
+            with self._lock(cid):
+                c = self.store.get("case", cid)
+                stuck = [d for d in c["docs"].values() if d["status"] in ("queued", "processing")]
+                for d in stuck:
+                    d.update(status="error", error="interrupted", state=None, progress=None)
+                if stuck:
+                    self._save(c, Actor("system"), "recovered", count=len(stuck))
+                    n += len(stuck)
+        return n
+
+    # ------------------------------------------------------------------ documents
+
+    def add_document(self, cid: str, data: bytes, name: str, *, actor: Actor = LOCAL, terms: Iterable[tuple[str, str]] = ()) -> str:
+        """Register a file. `process` must follow; the bytes are not kept."""
+        from ..formats.limits import kind_of
+        kind = kind_of(name)
+        if len(data) > self.limits.max_bytes:
+            from .errors import LimitExceeded
+            raise LimitExceeded("the file is over the size limit")
+        with self._lock(cid):
+            c = self._case(cid, actor, "review")
+            did = _new("d")
+            c["docs"][did] = {"label": f"Document {len(c['docs']) + 1}", "original_name": name[:200], "source_type": kind,
+                              "source_digest": digest(data), "status": "queued", "state": None, "error": None, "progress": None}
+            for tag, t in terms:
+                if tag in TYPES and t.strip():
+                    c["terms"].append([tag, t.strip()])
+            self._save(c, actor, "document_added", document=did)
+        return did
+
+    def cancel(self, cid: str, did: str, *, actor: Actor = LOCAL) -> None:
+        with self._lock(cid):
+            c = self._case(cid, actor, "review")
+            self._doc(c, did)
+            self._cancel.add((cid, did))
+            self._drop_doc(c, did, actor)
+
+    def _drop_doc(self, c, did, actor) -> None:
+        for k in RECORDS:
+            self.store.delete(k, did)
+        c["docs"].pop(did, None)
+        c["rev"] += 1
+        self._save(c, actor, "document_removed", document=did)
+
+    def process(self, cid: str, did: str, data: bytes, *, actor: Actor = LOCAL,
+                progress: Optional[Callable[[str, int, int], None]] = None) -> str:
+        """Read and detect. Slow; run it on a worker thread. Returns the status."""
+        with self._lock(cid):
+            c = self._case(cid, actor, "review")
+            d = self._doc(c, did)
+            if d["status"] != "queued":
+                raise Conflict("this document was already processed")
+            if d["source_digest"] != digest(data):
+                raise Conflict("these are not the bytes that were added")
+            d["status"] = "processing"
+            self._save(c, actor)
+            name, terms = f"x.{d['source_type']}", [tuple(t) for t in c["terms"]]
+
+        def tick(what: str, i: int, n: int) -> None:
+            if (cid, did) in self._cancel:
+                raise Cancelled()
+            if progress:
+                progress(what, i, n)
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="docanon-job-") as td:
+                p = Path(td) / name
+                p.write_bytes(data)
+                ir = self._reader(p, name, tick)
+            tick("detecting", 0, 1)
+            if self.model is None and self.require_model:
+                raise ModelError("no local model is configured", code="model_required")
+            found = detect(ir, model=self.model, terms=terms, ner=self.ner, progress=lambda i, n: tick("model", i, n))
+            if self.model is None:
+                from .ir import LOW_CONFIDENCE
+                ir.note("local model", LOW_CONFIDENCE, detail="not used - names written unusually may have been missed")
+            tick("saving", 1, 1)
+        except BaseException as exc:
+            with self._lock(cid):
+                self._cancel.discard((cid, did))
+                c = self.store.get("case", cid)
+                if c and did in c["docs"]:
+                    if isinstance(exc, Cancelled):
+                        self._drop_doc(c, did, actor)
+                    else:
+                        c["docs"][did].update(status="error", error=exc.code if isinstance(exc, DocAnonError) else "internal_error")
+                        self._save(c, actor, "document_failed", document=did)
+            raise
+        with self._lock(cid):
+            c = self.store.get("case", cid)
+            if c is None or did not in c["docs"] or (cid, did) in self._cancel:
+                self._cancel.discard((cid, did))
+                raise Cancelled()
+            from ..formats.write import TARGETS, default_target
+            self._put("ir", c, did, ir.to_dict())
+            self._put("found", c, did, [f.__dict__ for f in found])
+            tg = default_target(ir)
+            opts = [t for t in TARGETS[ir.family] if not (t == "csv" and len(ir.sections) > 1)]
+            c["docs"][did].update(status="review", state=None, target=tg, targets=opts, progress=None)
+            c["rev"] += 1
+            self._save(c, actor, "document_processed", document=did, findings=len(found))
+        return "review"
+
+    def run(self, cid: str, data: bytes, name: str, *, actor: Actor = LOCAL, terms=()) -> str:
+        """add_document + process, for callers that can wait."""
+        did = self.add_document(cid, data, name, actor=actor, terms=terms)
+        self.process(cid, did, data, actor=actor)
+        return did
+
+    def _ir(self, did: str) -> Document:
+        d = self.store.get("ir", did)
+        if d is None:
+            raise Conflict("this document has not been processed", code="not_processed")
+        return Document.from_dict(d)
+
+    def _found(self, did: str) -> list[Finding]:
+        return [Finding(**f) for f in self.store.get("found", did) or []]
+
+    def _ready_docs(self, c: dict) -> list[str]:
+        return [k for k, d in c["docs"].items() if d["status"] in ("review", "approved")]
+
+    # ------------------------------------------------------------------ identity
+
+    def _resolve(self, c: dict) -> tuple[list[idn.Mention], idn.Resolution]:
+        ms: list[idn.Mention] = []
+        for did in self._ready_docs(c):
+            ms += idn.mentions_of(did, self._ir(did), self._found(did))
+        return ms, idn.resolve(ms, c["decisions"])
+
+    def _assign(self, c: dict, ms: list[idn.Mention], res: idn.Resolution) -> dict[str, str]:
+        """mention id -> token hex. A person keeps the token already given to
+        most of their mentions, so released files stay joined to new ones."""
+        by = {m.id: m for m in ms}
+        votes = []
+        for pid, p in res.persons.items():
+            n: dict[str, int] = {}
+            for i in p.mentions:
+                h = c["people"].get(i)
+                if h:
+                    n[h] = n.get(h, 0) + 1
+            votes += [(-k, h, pid) for h, k in n.items()]
+        got: dict[str, str] = {}
+        used: set[str] = set()
+        for _, h, pid in sorted(votes):
+            if pid not in got and h not in used:
+                got[pid] = h
+                used.add(h)
+        out = {}
+        for pid, p in res.persons.items():
+            h = got.get(pid) or new_hex(c["tokens"])
+            c["tokens"][h] = {"type": "PERSON", "display": _display([by[i].text for i in p.mentions])}
+            for i in p.mentions:
+                out[i] = c["people"][i] = h
+        return out
+
+    def _value_token(self, c: dict, tag: str, text: str) -> str:
+        k = f"{tag}|{nz.normalize(tag, text)}"
+        v = c["values"].get(k)
+        if v is None:
+            h = new_hex(c["tokens"])
+            v = c["values"][k] = {"hex": h, "variants": {}}
+        v["variants"][text] = v["variants"].get(text, 0) + 1
+        c["tokens"][v["hex"]] = {"type": tag, "display": max(v["variants"], key=lambda t: (v["variants"][t], -len(t), t))}
+        return v["hex"]
+
+    # ------------------------------------------------------------------ review
+
+    def _accepted(self, c: dict, did: str = "") -> set[tuple[str, str]]:
+        return {(x["type"], x["norm"]) for x in c["dispositions"] if x["type"] and x.get("doc") in (None, did)}
+
+    def review(self, cid: str, *, actor: Actor = LOCAL) -> dict:
+        """Everything a reviewer needs, for all documents of the case."""
+        with self._lock(cid):
+            c = self._case(cid, actor, "review")
+            ms, res = self._resolve(c)
+            by = {m.id: m for m in ms}
+
+            def men(i):
+                m = by[i]
+                ev = {k: v for k, v in m.evidence.items()}
+                return {"id": i, "document": m.doc, "loc": m.loc, "start": m.start, "end": m.end, "text": m.text, "role": m.role,
+                        "evidence": {**ev, **({"id_number": list(m.ids.values())} if m.ids else {}), **({"birth_date": [m.dob]} if m.dob else {})}}
+            docs = {}
+            for did in self._ready_docs(c):
+                ir = self._ir(did)
+                acc = self._accepted(c, did)
+                docs[did] = {
+                    "label": c["docs"][did]["label"], "name": c["docs"][did]["original_name"],
+                    "coverage": [x.__dict__ for x in ir.coverage],
+                    "sections": [{"id": s.id, "kind": s.kind, "title": s.title, "blocks": [
+                        {"loc": b.loc, "text": b.text, "kind": b.kind, "row": b.row, "col": b.col, "table": b.table} for b in s.blocks]}
+                        for s in ir.sections],
+                    "findings": [{"loc": f.loc, "start": f.start, "end": f.end, "text": f.text, "type": f.type, "source": f.source,
+                                  "accepted": (f.type, f.norm) in acc} for f in self._found(did)]}
+            return {"documents": docs,
+                    "people": [{"id": p.id, "status": p.status, "reasons": p.reasons, "display": _display([by[i].text for i in p.mentions]),
+                                "mentions": [men(i) for i in p.mentions]} for p in res.persons.values()],
+                    "questions": [{**q.__dict__, "mentions": [men(i) for i in q.mentions]} for q in res.review],
+                    "relationships": res.edges, "households": list(res.households.values()),
+                    "decisions": len(c["decisions"]), "reasons": REASONS}
+
+    def decide(self, cid: str, action: str, *, mentions: Iterable[str] = (), target: Optional[str] = None,
+               item: Optional[str] = None, whole_person: bool = False, each: bool = False, actor: Actor = LOCAL) -> int:
+        """same (as `target`, a mention id) | different | unknown | undo.
+        Returns how many identity questions are still open."""
+        with self._lock(cid):
+            c = self._case(cid, actor, "review")
+            if action == "undo":
+                if not c["decisions"]:
+                    raise Conflict("there is nothing to undo")
+                c["decisions"].pop()
+            elif action in ("same", "different", "unknown"):
+                ms, res = self._resolve(c)
+                ids = {m.id for m in ms}
+                mids = sorted(set(mentions))
+                if not mids or not set(mids) <= ids or (action == "same" and target not in ids) \
+                        or (item is not None and item not in {q.id for q in res.review}):
+                    raise DocAnonError("unknown mention or question", code="invalid_request")
+                c["decisions"].append({"action": action, "mentions": mids, "target": target, "item": item,
+                                       "whole_person": bool(whole_person), "each": bool(each), "by": actor.id, "at": iso(now())})
+            else:
+                raise DocAnonError("unknown decision", code="invalid_request")
+            self._touched(c)
+            self._save(c, actor, "identity_" + action)
+            return len(self._resolve(c)[1].review)
+
+    def leave_unknown(self, cid: str, *, actor: Actor = LOCAL) -> int:
+        """Bulk answer: every open "which person" stays unidentified, with its
+        own neutral token; every "same person?" stays two people."""
+        with self._lock(cid):
+            c = self._case(cid, actor, "review")
+            for q in self._resolve(c)[1].review:
+                c["decisions"].append({"action": "unknown", "mentions": q.mentions if q.kind == "which_person" else [],
+                                       "item": q.id, "target": None, "each": False, "by": actor.id, "at": iso(now())})
+            self._touched(c)
+            self._save(c, actor, "identity_left_unknown")
+            return len(self._resolve(c)[1].review)
+
+    def mask(self, cid: str, text: str, tag: str = "PERSON", *, actor: Actor = LOCAL) -> int:
+        """Mask this text everywhere in the case (something was missed)."""
+        from .detect import merge, term_findings
+        if tag not in TYPES or not text.strip():
+            raise DocAnonError("give the text and a valid type", code="invalid_request")
+        with self._lock(cid):
+            c = self._case(cid, actor, "review")
+            c["terms"].append([tag, text.strip()])
+            n = nz.normalize(tag, text)
+            c["dispositions"] = [x for x in c["dispositions"] if x["norm"] != n]
+            hits = 0
+            for did in self._ready_docs(c):
+                ir = self._ir(did)
+                extra = term_findings(ir, [(tag, text)])
+                hits += len(extra)
+                if extra:
+                    self._put("found", c, did, [f.__dict__ for f in merge(ir, self._found(did) + extra)])
+            self._touched(c)
+            self._save(c, actor, "term_added", type=tag, hits=hits)
+            return hits
+
+    def accept(self, cid: str, did: str, tag: str, text: str, reason: str, *, actor: Actor = LOCAL) -> None:
+        """A reviewer says this value may stay as it is, in this document."""
+        if reason not in REASONS:
+            raise DocAnonError("choose one of the listed reasons", code="invalid_request")
+        with self._lock(cid):
+            c = self._case(cid, actor, "review")
+            self._doc(c, did)
+            c["dispositions"].append({"type": tag, "norm": nz.normalize(tag, text), "doc": did, "reason": reason,
+                                      "by": actor.id, "at": iso(now())})
+            self._touched(c)
+            self._save(c, actor, "value_accepted", type=tag, reason=reason)
+
+    def accept_coverage(self, cid: str, did: str, *, actor: Actor = LOCAL) -> None:
+        """A reviewer has compared the unreadable or doubtful parts with the source."""
+        with self._lock(cid):
+            c = self._case(cid, actor, "review")
+            self._doc(c, did)["coverage_checked"] = True
+            self._touched(c)
+            self._save(c, actor, "coverage_checked", document=did)
+
+    @staticmethod
+    def _touched(c: dict) -> None:
+        """Any change after a build makes the build, and an approval, stale."""
+        c["rev"] += 1
+        for d in c["docs"].values():
+            if d["status"] == "approved":
+                d["status"] = "review"
+            d["state"] = None
+            d.pop("release", None)
+
+    # ------------------------------------------------------------------ release
+
+    def _plan(self, c: dict, did: str):
+        """Located edits for one document + what the output is allowed to hold."""
+        pol = self.profiles[c["profile"]]
+        ms, res = self._resolve(c)
+        tok = self._assign(c, ms, res)
+        ir, found = self._ir(did), self._found(did)
+        accepted = self._accepted(c, did)
+        edits: dict[str, list] = {}
+        originals: dict[str, str] = {}
+        allowed: set[str] = set()
+        for f in found:
+            if (f.type, f.norm) in accepted or pol.action(f.type) == KEEP:
+                accepted.add((f.type, f.norm))
+                continue
+            act = pol.action(f.type)
+            if f.type == "PERSON":
+                rep = make("PERSON", tok[idn._mid(did, f)])
+            elif act == REMOVE:
+                rep = f"[{f.type} REMOVED]"
+                allowed.add(rep)
+            elif act == YEAR:
+                rep = coarsen_year(f.text)
+                allowed.add(rep)
+            else:
+                rep = make(f.type, self._value_token(c, f.type, f.text))
+            edits.setdefault(f.loc, []).append((f.start, f.end, rep))
+            originals[f.text] = f.type
+        titles = {}
+        for i, s in enumerate(ir.sections, 1):
+            if s.kind == "sheet":
+                w = nz.squash(s.title).split()
+                plain = all(x in _COMMON or x.isdigit() or x in ("sheet1", "sheet2", "sheet3", "data", "2025-2026") for x in w)
+                titles[s.id] = s.title if plain and w else f"Sheet {i}"
+        return ir, edits, titles, originals, allowed, accepted, res
+
+    def build(self, cid: str, did: str, target: Optional[str] = None, *, actor: Actor = LOCAL) -> dict:
+        """Write the sanitized file and verify it. Nothing is released yet."""
+        from ..formats.write import write
+        with self._lock(cid):
+            c = self._case(cid, actor, "review")
+            d = self._doc(c, did)
+            if d["status"] not in ("review", "approved"):
+                raise Conflict("this document has not been processed", code="not_processed")
+            target = target or d["target"]
+            ir, edits, titles, originals, allowed, accepted, res = self._plan(c, did)
+            data = write(ir, target, edits, titles)
+            issues, out = verify(data, target, originals=originals, allowed_values=allowed, accepted=accepted, limits=self.limits)
+            # Placement: where a value was replaced, the output holds the edit.
+            for loc, ed in edits.items():
+                want = edited(ir.block(loc).text, ed)
+                b = out.block(loc)
+                if target in ("xlsx", "csv") and (b is None or b.text.lstrip("'") != want.lstrip("'")):
+                    issues.append(issue("block", "residue", "", loc, "", "a replacement is not where it should be"))
+            here = {idn._mid(did, f) for f in self._found(did) if f.type == "PERSON"}
+            for q in res.review:
+                if here & set(q.mentions):
+                    issues.append(issue("review", "identity", "PERSON", q.id, "", q.why))
+            if not d.get("coverage_checked"):
+                for i, x in enumerate(ir.coverage):
+                    if x.status in NEEDS_DECISION:
+                        issues.append(issue("review", "coverage", x.what, f"{i}:{x.where}", "", x.detail or "could not be read reliably"))
+            state = state_of(issues)
+            lineage = {"cells": {}, "titles": {titles[s.id]: s.title for s in ir.sections if s.id in titles and titles[s.id] != s.title}}
+            for loc, ed in edits.items():
+                b = ir.block(loc)
+                lineage["cells"][loc] = [edited(b.text, ed), b.text, b.vtype, b.fmt]
+            self._put("lineage", c, did, lineage)
+            self._put("draft", c, did, {"data": base64.b64encode(data).decode(), "digest": digest(data), "target": target,
+                                        "rev": c["rev"], "issues": [i.as_dict() for i in issues]})
+            d.update(state=state, target=target)
+            self._save(c, actor, "built", document=did, state=state, issues=len(issues))
+            return {"state": state, "digest": digest(data), "target": target, "issues": [i.as_dict() for i in issues],
+                    "coverage": [x.__dict__ for x in ir.coverage]}
+
+    def preview(self, cid: str, did: str, *, actor: Actor = LOCAL) -> dict:
+        """The output text by location, for the side-by-side view."""
+        with self._lock(cid):
+            c = self._case(cid, actor, "review")
+            self._doc(c, did)
+            ir, edits, titles, *_ = self._plan(c, did)
+            self._save(c, actor)
+            return {"blocks": {loc: edited(ir.block(loc).text, e) for loc, e in edits.items()}, "titles": titles}
+
+    def approve(self, cid: str, did: str, expected_digest: str, *, actor: Actor = LOCAL) -> dict:
+        """Approve exactly these verified bytes. The one way to a release."""
+        with self._lock(cid):
+            c = self._case(cid, actor, "approve")
+            d = self._doc(c, did)
+            dr = self.store.get("draft", did)
+            if dr is None or d["state"] is None or dr["rev"] != c["rev"]:
+                raise ReleaseBlocked("something changed since the last check - check the document again", code="stale_build")
+            data = base64.b64decode(dr["data"])
+            if not (expected_digest == dr["digest"] == digest(data)):
+                raise ReleaseBlocked("the file changed since it was reviewed", code="digest_mismatch")
+            if d["state"] != READY or dr["issues"]:
+                raise ReleaseBlocked()
+            pol = self.profiles[c["profile"]]
+            ir = self._ir(did)
+            rid = _new("r")
+            man = self._signer().sign({
+                "schema": SCHEMA, "artifact_id": rid, "state": "approved", "digest": dr["digest"], "bytes": len(data),
+                "target": dr["target"], "filename": f"sanitized-{rid[1:9]}.{dr['target']}", "mime": _mime(dr["target"]),
+                "case_ref": "x" + secrets.token_hex(8), "policy": {"name": pol.name, "version": pol.version, "local_only": pol.local_only},
+                "detectors": ["patterns", "columns", "names"] + (["ner"] if self.ner else []) + ([f"model:{self.model.name}"] if self.model else []),
+                "counts": _counts(self._found(did)),
+                "coverage": [{"what": x.what, "status": x.status, "count": x.count, "where": x.where} for x in ir.coverage],
+                "dispositions": len([x for x in c["dispositions"] if x.get("doc") in (None, did)]),
+                "reviewed": True, "created_at": iso(now()), "expires_at": iso(now() + dt.timedelta(days=self.release_days)),
+                "notice": "Pseudonymized, not anonymous. Remaining facts may still identify people."})
+            self._put("artifact", c, did, {"id": rid, "data": dr["data"], "manifest": man})
+            self.store.delete("draft", did)
+            d.update(status="approved", release=rid)
+            self._save(c, actor, "approved", document=did, release=rid, digest=dr["digest"])
+            return man
+
+    def artifact(self, cid: str, did: str, *, actor: Actor = LOCAL, leaving: bool = False) -> tuple[bytes, dict]:
+        """The approved bytes, re-checked against the approval on every read.
+        `leaving`: the caller intends to send them outside the appliance."""
+        c = self._case(cid, actor, "release")
+        d = self._doc(c, did)
+        art = self.store.get("artifact", did)
+        if d["status"] != "approved" or art is None or art["id"] != d.get("release"):
+            raise ReleaseBlocked("this document has not been approved", code="not_approved")
+        data, man = base64.b64decode(art["data"]), art["manifest"]
+        if digest(data) != man["digest"]:
+            raise ReleaseBlocked("the stored file does not match its approval", code="digest_mismatch")
+        if parse(man["expires_at"]) <= now():
+            raise ReleaseBlocked("this release has expired - approve it again", code="expired")
+        if leaving and man["policy"]["local_only"]:
+            raise ReleaseBlocked("this profile keeps every file on the appliance", code="local_only")
+        return data, man
+
+    def revoke(self, cid: str, did: str, *, actor: Actor = LOCAL) -> None:
+        with self._lock(cid):
+            c = self._case(cid, actor, "approve")
+            d = self._doc(c, did)
+            self.store.delete("artifact", did)
+            if d["status"] == "approved":
+                d.update(status="review", state=None)
+            d.pop("release", None)
+            self._save(c, actor, "revoked", document=did)
+
+    def find_release(self, rid: str, *, actor: Actor = LOCAL) -> tuple[str, str]:
+        for cid in self.store.ids("case"):
+            c = self.store.get("case", cid)
+            for did, d in c["docs"].items():
+                if d.get("release") == rid:
+                    require(actor, "release", c)
+                    return cid, did
+        raise NotFound()
+
+    # ------------------------------------------------------------------ restore
+
+    def _tokens(self, c: dict) -> dict[str, dict]:
+        return c["tokens"]
+
+    def restore_text(self, cid: str, text: str, *, actor: Actor = LOCAL) -> tuple[str, Report]:
+        with self._lock(cid):
+            c = self._case(cid, actor, "restore")
+            out, rep = restore_text(text, self._tokens(c))
+            self._save(c, actor, "restored_text", restored=rep.restored, unresolved=len(rep.unresolved))
+            return out, rep
+
+    def restore_file(self, cid: str, data: bytes, name: str, *, target: Optional[str] = None,
+                     actor: Actor = LOCAL) -> tuple[bytes, str, Report]:
+        """Read an AI-returned file as untrusted input, restore, write a new file."""
+        from ..formats.write import TARGETS, default_target, write
+        c = self._case(cid, actor, "restore")
+        with tempfile.TemporaryDirectory(prefix="docanon-job-") as td:
+            from ..formats.limits import kind_of
+            n = f"x.{kind_of(name)}"
+            p = Path(td) / n
+            p.write_bytes(data)
+            ir = self._reader(p, n, None)
+        lin = [x for x in (self.store.get("lineage", did) for did in self._ready_docs(c)) if x]
+        edits, titles, rep = restore_document(ir, self._tokens(c), lin)
+        tg = target or default_target(ir)
+        if tg not in TARGETS[ir.family]:
+            raise DocAnonError("that output format is not available for this document", code="invalid_request")
+        out = write(ir, tg, edits, titles)
+        with self._lock(cid):
+            c = self._case(cid, actor, "restore")
+            self._save(c, actor, "restored_file", restored=rep.restored, unresolved=len(rep.unresolved))
+        return out, tg, rep
+
+    # ------------------------------------------------------------------ portability
+
+    def export_case(self, cid: str, passphrase: str, *, actor: Actor = LOCAL) -> bytes:
+        """A sealed bundle: everything needed to restore elsewhere. Contains
+        the decoder, so it is encrypted and never part of a release."""
+        from ..security.vault import export_sealed
+        with self._lock(cid):
+            c = self._case(cid, actor, "export")
+            recs = {did: {k: self.store.get(k, did) for k in ("ir", "found", "lineage", "artifact")} for did in c["docs"]}
+            self._save(c, actor, "exported")
+        return export_sealed({"schema": 1, "case": c, "records": recs}, passphrase, "case")
+
+    def import_case(self, raw: bytes, passphrase: str, *, actor: Actor = LOCAL) -> str:
+        """Always under a new id and the importer's ownership."""
+        from ..security.vault import import_sealed
+        require(actor, "create")
+        b = import_sealed(raw, passphrase, "case")
+        if not isinstance(b, dict) or b.get("schema") != 1 or not isinstance(b.get("case"), dict) or not isinstance(b.get("records"), dict):
+            raise DocAnonError("this case bundle is not in a format this version accepts", code="incompatible_schema")
+        c = b["case"]
+        try:
+            if c["profile"] not in self.profiles or set(b["records"]) != set(c["docs"]):
+                raise KeyError
+            for h, t in c["tokens"].items():
+                if len(h) != 32 or t["type"] not in TYPES or not isinstance(t["display"], str):
+                    raise KeyError
+            parse(c["expires_at"])
+            old = c["id"]
+        except (KeyError, TypeError, AttributeError, ValueError):
+            raise DocAnonError("this case bundle is damaged", code="incompatible_schema") from None
+        c.update(id=_new("c"), owner=actor.id, grants={})
+        remap = {d: _new("d") for d in c["docs"]}
+        ms_old = {}
+        for d, nd in remap.items():
+            for k, rec in b["records"][d].items():
+                if k in ("ir", "found", "lineage", "artifact") and rec is not None:
+                    self._put(k, c, nd, rec)
+            if b["records"][d].get("ir") and b["records"][d].get("found") is not None:
+                ir, fs = Document.from_dict(b["records"][d]["ir"]), [Finding(**f) for f in b["records"][d]["found"]]
+                ms_old.update({idn._mid(d, f): idn._mid(nd, f) for f in fs if f.type == "PERSON"})
+        c["docs"] = {remap[k]: v for k, v in c["docs"].items()}
+        c["people"] = {ms_old.get(k, k): v for k, v in c["people"].items()}
+        for x in c["decisions"]:
+            x["mentions"] = [ms_old.get(i, i) for i in x["mentions"]]
+            x["target"] = ms_old.get(x.get("target"), x.get("target"))
+            x["item"] = None if x.get("item") else None
+        for x in c["dispositions"]:
+            x["doc"] = remap.get(x.get("doc"), x.get("doc"))
+        self._save(c, actor, "imported", previous=old)
+        return c["id"]
+
+
+def _display(texts: list[str]) -> str:
+    """The best-attested full spelling, "First Last" before "LAST, FIRST"."""
+    n: dict[str, int] = {}
+    for t in texts:
+        n[t] = n.get(t, 0) + 1
+    return max(n, key=lambda t: (len(nz.name_parts(t)) > 1, "," not in t, not (t.isupper() or t.islower()), n[t], len(t), t))
+
+
+def _counts(found: list[Finding]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for f in found:
+        out[f.type] = out.get(f.type, 0) + 1
+    return dict(sorted(out.items()))
+
+
+def _mime(t: str) -> str:
+    from ..formats.write import MIME
+    return MIME[t]
