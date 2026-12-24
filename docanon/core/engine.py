@@ -137,7 +137,7 @@ class Engine:
     def _summary(self, c: dict) -> dict:
         return {"id": c["id"], "label": c["label"], "profile": c["profile"], "created_at": c["created_at"],
                 "expires_at": c["expires_at"], "local_only": self.profiles[c["profile"]].local_only,
-                "documents": [{"id": k, **{x: d.get(x) for x in ("label", "status", "error", "state", "progress", "release", "targets",
+                "documents": [{"id": k, **{x: d.get(x) for x in ("label", "status", "error", "state", "progress", "release", "target", "targets",
                                                                  "source_type")}} for k, d in c["docs"].items()]}
 
     def case(self, cid: str, *, actor: Actor = LOCAL) -> dict:

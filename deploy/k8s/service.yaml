@@ -1,0 +1,58 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: docanon-service }
+data:
+  DOCANON_BIND: 0.0.0.0:8080
+  DOCANON_ALLOWED_HOSTS: docs.example.internal
+  # The pod network. Only the ingress controller can reach the pod (network.yaml).
+  DOCANON_TRUSTED_PROXIES: 10.42.0.0/16
+  DOCANON_VAULT_KEY_FILE: /secrets/vault/vault.key
+  DOCANON_PARSER_URL: http://docanon-parser:8090
+  DOCANON_PARSER_SECRET_FILE: /secrets/parser/parser.secret
+  DOCANON_MODEL_URL: http://docanon-model:11434
+  DOCANON_MODEL_NAME: llama3.2
+  DOCANON_TRUSTED_INTERNAL: docanon-parser:8090,docanon-model:11434
+  DOCANON_WORKERS: "2"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: docanon-service }
+spec:
+  replicas: 1                       # one process: locks, sessions and jobs are in memory
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: docanon-service } }
+  template:
+    metadata: { labels: { app: docanon-service } }
+    spec:
+      serviceAccountName: docanon
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      priorityClassName: docanon-low
+      terminationGracePeriodSeconds: 60
+      securityContext: { runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: service
+          image: docanon
+          command: [docanon-service]
+          envFrom: [{ configMapRef: { name: docanon-service } }]
+          ports: [{ containerPort: 8080 }]
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          resources: { requests: { cpu: 500m, memory: 1Gi }, limits: { cpu: "4", memory: 4Gi } }
+          startupProbe: { httpGet: { path: /healthz, port: 8080 }, periodSeconds: 3, failureThreshold: 40 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8080 }, periodSeconds: 30, timeoutSeconds: 5 }
+          readinessProbe: { tcpSocket: { port: 8080 }, periodSeconds: 10 }
+          volumeMounts:
+            - { name: cases, mountPath: /data }
+            - { name: tmp, mountPath: /tmp }
+            - { name: vault, mountPath: /secrets/vault, readOnly: true }
+            - { name: parser, mountPath: /secrets/parser, readOnly: true }
+      volumes:
+        - { name: cases, persistentVolumeClaim: { claimName: docanon-cases } }
+        - { name: tmp, emptyDir: { medium: Memory, sizeLimit: 1Gi } }
+        - { name: vault, secret: { secretName: docanon-vault, defaultMode: 0440 } }
+        - { name: parser, secret: { secretName: docanon-parser, defaultMode: 0440 } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: docanon-service }
+spec: { selector: { app: docanon-service }, ports: [{ port: 8080 }] }

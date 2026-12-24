@@ -32,6 +32,8 @@ from .tokens import TOKEN_RE
 _BUSINESS_NO = re.compile(r"(?i)\b(?:invoice|order|purchase order|po|quote|tracking|serial|part|model|sku|upc|isbn|version|build)"
                           r"(?:\s*(?:no\.?|num(?:ber)?|id|[#:.]))*\s*$")
 
+_GLUED = re.compile(r"\[[A-Z]+_[0-9A-F]{32}\](?=[a-zà-ÿ])(?!s\b)|(?<=[^\W\d_])\[[A-Z]+_[0-9A-F]{32}\]")
+
 BLOCKED, REVIEW, READY = "BLOCKED", "REVIEW REQUIRED", "READY FOR APPROVED AI"
 
 _PARTS = {
@@ -158,7 +160,14 @@ def scan(doc: Document, inner: str = "", *, originals: dict[str, str], allowed_v
         seen.add(k)
         issues.append(issue("review", "detected", f.type, f.loc, f.text, "looks like personal data that was not masked"))
 
-    # 4. leftovers
+    # 4. a token glued to letters: only part of a word was replaced
+    for b in doc.blocks():
+        t = nz.fold(b.text)[0]
+        for m in _GLUED.finditer(t):
+            s = max(0, m.start() - 20)
+            issues.append(issue("block", "residue", "PERSON", b.loc, re.sub(r"\[\w+\]", "[...]", t[s:m.end() + 20])[:60], "part of a word is left beside a replaced value"))
+
+    # 5. leftovers
     first, last = _names("first_names"), _names("surnames")
     metric = {(v.section.id, v.table, c) for v in tables(doc) for c, t in v.titles.items() if _METRIC.search(t)}
     for b in doc.blocks():

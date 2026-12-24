@@ -1,0 +1,11 @@
+# K3s / Kubernetes. Read docs/DEPLOY.md first, then make your own overlay with
+# the host name, the image digest and the model. Nothing here touches any
+# other namespace.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: docanon
+resources: [namespace.yaml, network.yaml, storage.yaml, service.yaml, parser.yaml, model.yaml, ingress.yaml]
+images:
+  - name: docanon
+    newName: registry.example.internal/docanon
+    newTag: 2.0.0

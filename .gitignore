@@ -37,3 +37,12 @@ familygraph.json
 .coverage
 htmlcov/
 test-output/
+
+# Deployment secrets and backups
+deploy/**/.env
+deploy/**/tls/
+deploy/**/secrets/
+*.key
+*.pem
+*.docanon
+*.tar

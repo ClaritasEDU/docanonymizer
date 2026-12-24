@@ -234,13 +234,16 @@ def ask(question: str, docs: list[tuple[str, Document]], model, *, max_chars: in
         text = str(s["text"]).strip()[:2000]
         cites = [str(c).strip("[] ") for c in s.get("cites") or [] if str(c).strip("[] ") in places]
         src = " ".join(places[c][2] for c in cites)
-        figures = {number(x) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", re.sub(r"\[[A-Z]+_[0-9A-F]{32}\]", "", text))}
-        known = {number(x) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", src)}
+        figures, known = _figures(text), _figures(src)
         tokens = set(re.findall(r"\[[A-Z]+_[0-9A-F]{32}\]", text))
         out.append({"text": text, "supported": bool(cites) and figures <= known and all(t in src for t in tokens),
                     "cites": [{"document": places[c][0], "loc": places[c][1]} for c in cites]})
     return {"kind": "text", "question": q, "statements": out, "passages_not_read": left_out,
             "notice": "Written by a local model. Check the cited places before relying on it."}
+
+
+def _figures(t: str) -> set:
+    return {number(x) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", re.sub(r"\[[A-Z]+_[0-9A-F]{32}\]", " ", t))}
 
 
 def _json(raw: str) -> dict:

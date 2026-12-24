@@ -1,0 +1,44 @@
+# A private model server for this application only. It cannot download: load the
+# model into the volume first (docs/DEPLOY.md). Leave this file out, and change
+# DOCANON_MODEL_URL and network.yaml, when you use an enrolled one instead.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: docanon-model }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: docanon-model } }
+  template:
+    metadata: { labels: { app: docanon-model } }
+    spec:
+      serviceAccountName: docanon
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      priorityClassName: docanon-low
+      # Add `runtimeClassName: nvidia` in your overlay if your cluster needs it.
+      securityContext: { runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: model
+          image: ollama/ollama@sha256:d77166071334b4e4f1047054cbf9492e444b2d34dcd4b4dea571ef3aeeed896d
+          env:
+            - { name: HOME, value: /models }
+            - { name: OLLAMA_NOPRUNE, value: "1" }
+            - { name: OLLAMA_NOHISTORY, value: "1" }
+            - { name: OLLAMA_KEEP_ALIVE, value: 5m }
+            - { name: OLLAMA_NUM_PARALLEL, value: "1" }
+            - { name: OLLAMA_MAX_LOADED_MODELS, value: "1" }
+          ports: [{ containerPort: 11434 }]
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          resources: { requests: { cpu: "1", memory: 8Gi }, limits: { cpu: "8", memory: 48Gi, nvidia.com/gpu: 1 } }
+          readinessProbe: { httpGet: { path: /api/tags, port: 11434 }, periodSeconds: 10 }
+          volumeMounts:
+            - { name: models, mountPath: /models }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: models, persistentVolumeClaim: { claimName: docanon-models } }
+        - { name: tmp, emptyDir: { sizeLimit: 4Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: docanon-model }
+spec: { selector: { app: docanon-model }, ports: [{ port: 11434 }] }

@@ -1,0 +1,7 @@
+# Add with: docker compose -f compose.yaml -f compose.gpu.yaml up -d
+services:
+  model:
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: 1, capabilities: [gpu] }]

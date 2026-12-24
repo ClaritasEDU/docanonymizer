@@ -152,6 +152,7 @@ select {
   background: var(--accent-bg); color: var(--accent-fg);
   white-space: nowrap;
 }
+a.btn { display: inline-flex; align-items: center; text-decoration: none; }
 .btn.sm { height: 32px; padding: 0 10px; font-size: 12px; }
 .btn.block { width: 100%; }
 .btn.secondary {

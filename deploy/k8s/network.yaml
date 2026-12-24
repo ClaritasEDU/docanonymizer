@@ -1,0 +1,47 @@
+# Deny everything, then name each allowed path. K3s enforces these by default;
+# on another cluster check that your network plugin does.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: deny-all }
+spec: { podSelector: {}, policyTypes: [Ingress, Egress] }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: service }
+spec:
+  podSelector: { matchLabels: { app: docanon-service } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { app.kubernetes.io/name: traefik } }
+      ports: [{ port: 8080 }]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app: docanon-parser } } }]
+      ports: [{ port: 8090 }]
+    - to: [{ podSelector: { matchLabels: { app: docanon-model } } }]
+      ports: [{ port: 11434 }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: parser }
+spec:
+  podSelector: { matchLabels: { app: docanon-parser } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{ podSelector: { matchLabels: { app: docanon-service } } }]
+      ports: [{ port: 8090 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: model }
+spec:
+  podSelector: { matchLabels: { app: docanon-model } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{ podSelector: { matchLabels: { app: docanon-service } } }]
+      ports: [{ port: 11434 }]

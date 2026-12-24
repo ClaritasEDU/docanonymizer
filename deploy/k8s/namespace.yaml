@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: docanon
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: docanon }
+automountServiceAccountToken: false
+---
+# Stops this namespace from taking the machine from other applications.
+apiVersion: v1
+kind: ResourceQuota
+metadata: { name: docanon }
+spec:
+  hard: { requests.memory: 64Gi, limits.memory: 72Gi, pods: "8", requests.nvidia.com/gpu: "1" }
+---
+# The lowest class: under pressure this application gives way first.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata: { name: docanon-low }
+value: -10
+preemptionPolicy: Never
+globalDefault: false
+description: DocAnonymizer never evicts another application.

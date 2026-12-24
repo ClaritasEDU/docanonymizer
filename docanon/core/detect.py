@@ -17,7 +17,8 @@ from __future__ import annotations
 import functools
 import json
 import re
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, replace
 from importlib import resources
 from typing import Callable, Iterable, Optional, Protocol
 
@@ -261,9 +262,9 @@ wall ward walls waters weeks may gay lucky major dean miles drew case don gene g
 sue terry tom tony trinity victor wade warren harmony destiny genesis page parker porter potter carpenter baker
 butler fisher farmer gardener shepherd miller weaver taylor turner walker cooper mercer sawyer tanner tyler archer""".split())
 _CAP = r"[^\W\d_a-z][\w'’-]*[a-zà-ÿ][\w'’-]*|[A-Z]{2,}(?:['’-][A-Z]+)*"
-_NAME_RUN = re.compile(rf"(?<![\w@.])(?:{_CAP})(?:[ ](?:[A-Z]\.?|(?:de|del|de la|la|van|von|der|bin|al|da|dos|di|st\.)(?= )|{_CAP}))*(?![\w@])")
-_HONOR = re.compile(rf"\b(?:Mr|Mrs|Ms|Miss|Mx|Dr|Fr|Father|Sister|Sr|Rev|Reverend|Deacon|Coach|Prof|Professor|Msgr|Sra?|Señora?)\.?[ ]+(?P<v>(?:{_CAP})(?:[ ](?:[A-Z]\.|{_CAP}))*)")
-_CUE = re.compile(rf"(?i:\b(?:name|student|child|parent|guardian|mother|father|mom|dad|spouse|wife|husband|son|daughter|brother|sister|sibling|contact|teacher|signed|sincerely|regards|dear|hi|hello|cc|from|to|attn|attention|prepared by|submitted by|patient|donor|employee))(?:\s+(?i:is|was|named|called))?\s*[:,]?\s+(?P<v>(?:{_CAP})(?:[ ](?:[A-Z]\.?|{_CAP}))*)")
+_NAME_RUN = re.compile(rf"(?<![\w@.])(?:{_CAP})(?:[ ]{{1,2}}(?:[A-Z]\.?(?!\w)|(?:de|del|de la|la|van|von|der|bin|al|da|dos|di|st\.)(?= )|{_CAP}))*(?![\w@])")
+_HONOR = re.compile(rf"\b(?:Mr|Mrs|Ms|Miss|Mx|Dr|Fr|Father|Sister|Sr|Rev|Reverend|Deacon|Coach|Prof|Professor|Msgr|Sra?|Señora?)\.?[ ]+(?P<v>(?:{_CAP})(?:[ ]{{1,2}}(?:[A-Z]\.(?!\w)|{_CAP}))*)(?!\w)")
+_CUE = re.compile(rf"(?i:\b(?:name|student|child|parent|guardian|mother|father|mom|dad|spouse|wife|husband|son|daughter|brother|sister|sibling|contact|teacher|signed|sincerely|regards|dear|hi|hello|cc|from|to|attn|attention|prepared by|submitted by|patient|donor|employee))(?:\s+(?i:is|was|named|called))?\s*[:,]?\s+(?P<v>(?:{_CAP})(?:[ ]{{1,2}}(?:[A-Z]\.?(?!\w)|{_CAP}))*)(?!\w)")
 _COMMON = set("""the a an and or of for to in on at by with from this that these those is are was were be we you they he
 she it our your their his her its all any each every no not yes if then than when where which who what why how please
 thank thanks dear hello hi monday tuesday wednesday thursday friday saturday sunday january february march april may
@@ -616,6 +617,39 @@ def merge(doc: Document, found: list[Finding]) -> list[Finding]:
     return sorted(out, key=lambda f: (order[f.loc], f.start))
 
 
+_NEXT = re.compile(rf"[ ]{{1,2}}((?:{_CAP}))(?![\w@])")
+
+
+def _whole(doc: Document, found: list[Finding]) -> list[Finding]:
+    """No finding ends inside a word, whoever reported it, and a single given
+    name takes the capitalised word after it along: "[PERSON] Brandt" would
+    still name the person."""
+    def part(ch: str) -> bool:
+        return ch.isalnum() and ord(ch) < 0x2E80 or bool(unicodedata.combining(ch)) or ord(ch) in nz.ZERO_WIDTH
+
+    out = []
+    for f in found:
+        b = doc.block(f.loc)
+        t, s, e = b.text, f.start, f.end
+        if f.source in ("wrap", "wrapped") or not 0 <= s < e <= len(t):
+            out.append(f)
+            continue
+        if part(t[e - 1]):
+            while e < len(t) and part(t[e]):
+                e += 1
+        if part(t[s]):
+            while s > 0 and part(t[s - 1]):
+                s -= 1
+        if f.type == "PERSON" and b.kind != "cell" and len(t[s:e].split()) == 1:
+            rest, ix = nz.fold(t[e:])
+            m = _NEXT.match(rest)
+            w = nz.unaccent(m[1]).lower() if m else ""
+            if m and w not in _COMMON and w not in _WORDS:
+                e += ix[m.end() - 1] + 1
+        out.append(f if (s, e) == (f.start, f.end) else replace(f, start=s, end=e, text=t[s:e]))
+    return out
+
+
 def detect(doc: Document, *, model: Optional[Model] = None, terms: Iterable[tuple[str, str]] = (),
            ner: Optional[NameModel] = None, chunk_chars: int = 6000,
            progress: Optional[Callable[[int, int], None]] = None) -> list[Finding]:
@@ -647,6 +681,6 @@ def detect(doc: Document, *, model: Optional[Model] = None, terms: Iterable[tupl
         if len(sure) >= 5 and not by_model:
             doc.note("local model results", LOW_CONFIDENCE, detail="the model reported nothing where other checks found personal data")
         found += by_model
-    merged = merge(doc, found)
+    merged = merge(doc, _whole(doc, found))
     extra = [f for f in alias_findings(doc, merged) + value_findings(doc, merged) if f.loc not in headers]
     return merge(doc, merged + extra)

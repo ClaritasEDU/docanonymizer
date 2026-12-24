@@ -75,6 +75,7 @@ from . import github_mgr
 from . import pipeline
 from . import unanonymize as unan
 from . import vaultkeeper
+from . import workspace
 from .authgate import COOKIE, HEADER, Gate
 from .config import (
     DEV_GITHUB_EXPORT,
@@ -169,7 +170,7 @@ def create_app() -> Flask:
             return None
         cookie = request.cookies.get(COOKIE)
         if gate.csrf(cookie) is None:
-            if request.path == "/":
+            if request.path in ("/", "/workspace"):
                 return _closed_page(), 401
             return jsonify({"error": "open the link shown in the terminal first", "code": "no_session"}), 401
         if request.path not in _BACKGROUND and not request.path.endswith("/status"):
@@ -199,6 +200,8 @@ def create_app() -> Flask:
             csrf=gate.csrf(request.cookies.get(COOKIE)),
             github=DEV_GITHUB_EXPORT,
         )
+
+    workspace.register(app, gate)
 
     # -----------------------------------------------------------------------
     # Health

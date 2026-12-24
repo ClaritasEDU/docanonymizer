@@ -1,0 +1,15 @@
+# The K3s ingress controller (Traefik), TLS only. Bind Traefik to the LAN or VPN
+# address of the server; this file cannot do that for you.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: docanon
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.tls: "true"
+spec:
+  tls: [{ hosts: [docs.example.internal], secretName: docanon-tls }]
+  rules:
+    - host: docs.example.internal
+      http:
+        paths: [{ path: /, pathType: Prefix, backend: { service: { name: docanon-service, port: { number: 8080 } } } }]

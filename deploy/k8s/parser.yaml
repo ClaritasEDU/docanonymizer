@@ -1,0 +1,40 @@
+# Reads untrusted files. No key, no store, no way out, restarted at will.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: docanon-parser }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: docanon-parser } }
+  template:
+    metadata: { labels: { app: docanon-parser } }
+    spec:
+      serviceAccountName: docanon
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      priorityClassName: docanon-low
+      securityContext: { runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: parser
+          image: docanon
+          command: [docanon-parser]
+          env:
+            - { name: DOCANON_PARSER_SECRET_FILE, value: /secrets/parser/parser.secret }
+            - { name: DOCANON_PARSER_JOBS, value: "2" }
+            - { name: DOCANON_OCR_LANG, value: eng }
+            - { name: OMP_THREAD_LIMIT, value: "2" }
+          ports: [{ containerPort: 8090 }]
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          resources: { requests: { cpu: 500m, memory: 1Gi }, limits: { cpu: "6", memory: 10Gi } }
+          livenessProbe: { httpGet: { path: /health, port: 8090 }, periodSeconds: 30, timeoutSeconds: 5 }
+          readinessProbe: { httpGet: { path: /ready, port: 8090 }, periodSeconds: 10 }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            - { name: parser, mountPath: /secrets/parser, readOnly: true }
+      volumes:
+        - { name: tmp, emptyDir: { medium: Memory, sizeLimit: 3Gi } }
+        - { name: parser, secret: { secretName: docanon-parser, defaultMode: 0440 } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: docanon-parser }
+spec: { selector: { app: docanon-parser }, ports: [{ port: 8090 }] }

@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
-_ZERO_WIDTH = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff\u00ad\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"))
+ZERO_WIDTH = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff\u00ad\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"))
 _LIKE = {**{ord(c): "-" for c in "\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe58\ufe63\uff0d"},
          **{ord(c): "'" for c in "\u2018\u2019\u02bc\u00b4`"}, **{ord(c): '"' for c in "\u201c\u201d"}}
 # Letters from other scripts drawn exactly like Latin ones.
@@ -24,7 +24,7 @@ def fold(text: str) -> tuple[str, list[int]]:
     script_latin = bool(re.search(r"[A-Za-z0-9]", text))
     for i, ch in enumerate(text):
         o = ord(ch)
-        if o in _ZERO_WIDTH:
+        if o in ZERO_WIDTH:
             continue
         r = _LIKE.get(o)
         if r is not None and ch.isalpha() and not script_latin:

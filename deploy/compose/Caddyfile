@@ -1,0 +1,21 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+https://{$DOCANON_HOST} {
+	tls /tls/server.crt /tls/server.key {
+		protocols tls1.2 tls1.3
+	}
+	request_body {
+		max_size 52MB
+	}
+	# No access log: a path never holds a name, but there is no need for one.
+	reverse_proxy service:8080 {
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto https
+		transport http {
+			response_header_timeout 15m
+		}
+	}
+}
