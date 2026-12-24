@@ -42,9 +42,11 @@ Product builder, not a coder. I bring requirements and product vision; Claude Co
 
 This tool exists specifically to keep sensitive documents off public LLMs. Every architectural decision must reinforce that guarantee.
 
-- **Zero external calls** - the only network traffic allowed is to configured local LLM endpoints and, for spreadsheets, a local or LAN Family Graph (plus GitHub on explicit user action, see rule 12)
-- **Endpoint guard** - warn loudly before saving any non-localhost URL as an endpoint
+- **Zero external calls** - the only network traffic allowed is to configured local LLM endpoints and, for spreadsheets, a local or LAN Family Graph. Outside analysis exists only as a separate, optional container that takes approved files (rule 12)
+- **Endpoint guard** - every call to a local server goes through `docanon/security/netguard.py`: private addresses only, resolved and pinned, https off this machine, no redirects, no proxies. Models that a local server forwards to a cloud are refused before any text is sent
 - **No logging of document content** - log metadata (file name, char count, PII counts) but never log actual text from the document or the PII values themselves
+- **Mappings are encrypted** - anything that holds an original goes through the vault (`docanon/security/`). Never write one in the clear
+- **Untrusted files are opened apart** - uploads and AI answers are parsed in a worker process or container, never in the process that holds the key
 - **Temp file hygiene** - files in `/uploads` must be deleted immediately after processing completes or fails, not on a schedule
 
 ---
@@ -94,12 +96,19 @@ Both files are living documents. Keep them current. They are the memory of this 
 
 ## Tech Stack
 
-- **Backend:** Python 3.11+, Flask
-- **LLM integration:** Ollama-style and OpenAI-compatible local endpoints via adapter layer
-- **File handling:** pdfplumber, python-docx, openpyxl, python-pptx, LibreOffice (system, optional)
-- **Frontend:** Single HTML page, vanilla JS, no external CSS frameworks or CDNs
-- **Config:** `.env` for environment, `endpoints.json` for LLM backends, `*.key.json` for anonymization keys, `familygraph.json` (0600, gitignored) for the Family Graph URL and API key
-- **No database.** No auth. No cloud dependencies of any kind.
+- **Core:** `docanon/`, Python 3.11+, no Flask. Desktop, server and embedding all use it. New behavior goes here first
+- **Desktop:** `app/`, Flask on 127.0.0.1, opened by the launch link that `run.py` prints
+- **Server:** `docanon/service/`, Flask and waitress, ONE process, accounts and roles, API under `/v1`. Containers in `deploy/`
+- **LLM integration:** Ollama-style and OpenAI-compatible local servers
+- **File handling:** pdfplumber, pypdfium2, python-docx, openpyxl, python-pptx, lxml, Tesseract and LibreOffice (system)
+- **Frontend:** vanilla JS, no external CSS frameworks or CDNs. The workspace is `docanon/service/static/workspace.js`, shared by desktop and server
+- **Packages:** pinned with checksums in `requirements/*.lock`. No `tiktoken` or anything else that downloads at run time
+- **Config:** `.env`, `endpoints.json`, `*.key.json` (encrypted), `familygraph.json` (0600, gitignored)
+- **No database.** Encrypted files. No cloud dependencies of any kind
+
+Read `docs/ARCHITECTURE.md` before changing anything about security, and add to `docs/DECISIONS.md` when you make a lasting choice.
+
+Before saying a change is done, run `python -m pytest -q -n auto` and `ruff check .`. Use made-up data only. Never skip a test to get green.
 
 ---
 
@@ -130,6 +139,7 @@ The aesthetic is terminal-esque, black and white. Think `htop` or a monochrome I
 
 ## Key Business Rules (Do Not Break)
 
+0. Rules 1 to 5 describe the ANONYMIZE and UNANONYMIZE tabs. Cases (workspace, server, library) use `[TYPE_` plus 32 hex characters, valid in one case only, and join mentions of a person by evidence. A name alone never joins two people, and what is unclear is asked, never guessed
 1. Every distinct PII value gets its own identifier: `[PERSON_3A4F9C2B1D0E]`, `[EMAIL_7C1B0A94E2D3]`. An identifier is NEVER shared by two values and NEVER reissued - not within a file, not across files (enforced against every key in `/keys` plus `keys/issued_ids.ledger`). This replaced the v1.3 shared-suffix rule on 2026-09-27 (owner decision) because a shared suffix makes AI output ambiguous to restore. Relationships the model reports (Jane's email belongs to Jane) are recorded as `linked_to` in the key file, never by sharing an ID.
 2. Identifiers are 12-character uppercase hex with at least one letter and one digit, and never digits-E-digits (Excel scientific notation)
 3. Replacement is single-pass, leftmost-longest (longest original wins at a position), and never rewrites inside one of the run's own placeholders (protection is by exact placeholder, never by shape - PII that looks like a token is still replaced). Short numbers (no letters, under 7 digits) match only as whole numbers: not glued to letters (A94), not part of one formatted number (1,945 / 94.5), but each item of a comma list counts. The raw XML pass never writes into coordinates, ids, rsids, or formula references
@@ -138,8 +148,11 @@ The aesthetic is terminal-esque, black and white. Think `htop` or a monochrome I
 6. Preview is mandatory - user must confirm before any file is written. No skip path.
 7. Output file is always freshly constructed - never a modified copy of the original binary
 8. Deep scrub covers all hidden layers: tracked changes, comments, author metadata, full ZIP XML walk for DOCX/XLSX
-9. Download and GitHub push are disabled until the post-scrub verification pass returns zero residual PII
+9. Nothing leaves (download, copy, handoff, outside analysis) until the finished file was read again and every finding was masked or accepted with a reason. In a case it also needs an approval, which covers one digest and dies with any change
 10. Verification logs pass/fail and match types only - matched PII values are never written to logs
-11. github.json must be in .gitignore - verify this before first commit. It contains PATs.
-12. GitHub API is the only permitted external network call, and only on explicit user action. LLM endpoints must be localhost or LAN only. The Family Graph URL must be localhost or LAN too, and there is no override (unlike LLM endpoints) because the call carries the whole roster. Proxy environment variables are ignored for Family Graph calls.
+11. github.json must be in .gitignore - verify this before first commit. It contains PATs. GitHub push runs only with `DOCANON_DEV_GITHUB_EXPORT=1` and only for made-up files
+12. No code in `app/` or `docanon/` may call an outside service, with two exceptions that are off by default: the GitHub development switch, and `docanon/connectors/outbound.py` in its own container with no key. LLM endpoints must be localhost, or LAN over https. The Family Graph URL must be localhost or LAN over https too, and there is no override (unlike LLM endpoints) because the call carries the whole roster. Proxy environment variables are ignored for Family Graph calls.
 13. Community identifiers (`I` + 16 hex for a person, `F` + 16 hex for a household; legacy 8-hex codes still restore) are minted only by Family Graph, never by Doc Anonymizer. They apply only to tabular files (xlsx, xls, ods, csv) and only when Family Graph is configured - PDFs, DOCX, PPTX, scans, and text make zero Family Graph calls. Every review item must be answered before [ CONFIRM AND SCRUB ] enables; skipping community ids is an explicit [ CONTINUE WITHOUT COMMUNITY IDS ] choice, never a silent fallback. The commit goes to Family Graph before the scrub and carries an idempotency key, so a resend never writes twice. If the outcome is unknown (timeout, dropped connection, 5xx) the file is frozen - decisions cannot change, and the only ways on are resending the identical request or cancelling the file. Changing the Family Graph URL requires re-entering the key, so the key never follows a changed URL, and a frozen resend is refused if the URL or key changed. Community ids, names, and candidate data are never logged - counts, HTTP status, and timings only.
+14. Files marked local only (enrollment, IEP, health, payroll, HR) never go to an outside AI, whatever anyone clicks.
+15. Values released without a code (a birth year, a removed password) are restored only beside the codes they were released with. Never by position alone.
+16. Other applications are never changed from here. Integrations are optional, off by default, versioned under `/v1`, and tested against made-up receivers in `examples/`.

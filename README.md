@@ -1,77 +1,84 @@
-# Doc Anonymizer
+# DocAnonymizer
 
-Local document anonymizer. Strips PII from documents using any local LLM endpoint (Ollama, LM Studio, llama.cpp, or any OpenAI-compatible local server). The original document never leaves the machine.
+Take names and other personal details out of a document, let an AI work on it, then put the names back into the answer. All of it on a machine you control.
 
-See `business_spec.md` for the why and `doc-anonymizer-prd.md` for the full spec.
+Every person gets a code such as `[PERSON_...]`. The same person has the same code in every file of a case. Two people who share a name get two codes. The list that connects codes to people is encrypted and never leaves.
 
----
+The output is pseudonymized, not anonymous. What a document says can still point to someone, so a person reads and approves every file before it goes anywhere.
 
-## Install (Mac)
+## Pick how to run it
 
-```bash
-cd ~/doc-anonymizer
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-Optional - LibreOffice unlocks `.doc`, `.ppt`, `.odt`, `.ods`, `.odp`:
-
-```bash
-brew install --cask libreoffice
-```
-
-A local LLM is required. Easiest setup:
-
-```bash
-brew install ollama
-ollama pull llama3.1:8b
-ollama serve
-```
-
-**Which model.** Measured on a messy 25-row pledge sheet (names, emails,
-phones, addresses, plus spouses and phone numbers inside free-text notes):
-
-| Model | PII caught | Notes |
+| | For | Start here |
 |---|---|---|
-| llama3.2 (3B) alone | 91 of 112 | before the app's safety layers |
-| llama3.2 + app safety layers | 111 of 112 | missed one spouse name in a note |
-| llama3.1:8b + app safety layers | 112 of 112 | about 3x slower than llama3.2 |
+| **Desktop** | One person on a Mac | [docs/QUICKSTART.md](docs/QUICKSTART.md) |
+| **Your own server** | A small team, on an NVIDIA DGX Spark or any Linux server | [docs/DEPLOY.md](docs/DEPLOY.md) |
+| **Inside another product** | Adding it to an app you already have | [docs/INTEGRATION.md](docs/INTEGRATION.md) |
 
-Use `llama3.1:8b` for anything sensitive (needs about 5 GB of free memory).
-`llama3.2` is faster and fine for simple lists, but always read the preview
-for names inside free-text notes. To switch models: `[ MANAGE ENDPOINTS ]` >
-`[ EDIT ]` > MODEL `llama3.1:8b` > `[ SAVE ]`. A brand-new install picks it up
-from `.env` instead: `DEFAULT_MODEL=llama3.1:8b`.
+All three use the same core, so they find, check and restore the same way. No other application has to change, and each connection is off until you turn it on.
 
----
+Status, test results and known limits are in [IMPLEMENTATION-STATUS.md](IMPLEMENTATION-STATUS.md). How it is built and what it protects against is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## Run
+## Run it on a Mac
 
 ```bash
-cd ~/doc-anonymizer
-source .venv/bin/activate
-python run.py
+cd ~/doc-anonymizer && python3 -m venv .venv
 ```
 
-Then open `http://localhost:5000`.
+```bash
+cd ~/doc-anonymizer && .venv/bin/pip install --require-hashes -r requirements/desktop.lock
+```
+
+```bash
+cd ~/doc-anonymizer && .venv/bin/python run.py --open
+```
+
+You also need a local model. The quick start covers that.
+
+## How a file goes through
+
+1. **Read.** The file is opened in a separate, locked-down process. Anything that cannot be carried over is listed, such as comments, macros or pictures.
+2. **Find.** Rules, column titles, name lists and the local model each look for personal details.
+3. **Who is who.** Names join only when an ID or two kinds of evidence agree. The rest is a question for you.
+4. **Review.** You see the page beside its cleaned copy.
+5. **Check.** A new file is written, opened again and searched for anything left. A problem blocks it.
+6. **Approve.** Your approval covers exactly those bytes. Any change cancels it.
+7. **Restore.** Paste or drop the AI's answer. Codes that cannot be matched are listed, never guessed.
+
+## File types
+
+| | In | Comes out as |
+|---|---|---|
+| Spreadsheets | xlsx, xls, ods, csv | xlsx, csv |
+| Documents | docx, doc, odt, rtf, txt, md, html | docx, pdf, md, txt |
+| Slides | pptx, ppt, odp | docx, pdf, md, txt |
+| PDF and scans | pdf, png, jpg, tiff | docx, pdf, md, txt |
+
+Older Office files need LibreOffice. Scans need Tesseract. The server image has both. For Google files, download them as xlsx, docx or pptx first.
+
+The output is a new, plain file. Text, tables, headings and bold survive. Pictures, colors, comments, formulas and page layout do not.
+
+## Which model
+
+Measured with version 1 on a messy 25-row pledge sheet with spouses and phone numbers inside notes:
+
+| Model | Found | |
+|---|---|---|
+| llama3.2 (3B) alone | 91 of 112 | without the app's own rules |
+| llama3.2 with the app's rules | 111 of 112 | missed one spouse in a note |
+| llama3.1:8b with the app's rules | 112 of 112 | about 3x slower |
+
+Use `llama3.1:8b` or larger for real files. Models that run in someone's cloud are refused, even when a program on your own machine offers them.
 
 ---
 
-## The AI round trip
+## Working with one file (ANONYMIZE and UNANONYMIZE tabs)
 
-1. **ANONYMIZE tab:** drop a spreadsheet (or any document), click `[ DETECT PII ]`, review the preview, click `[ CONFIRM AND SCRUB ]`.
-2. Every name, email, phone, and address is now a unique 12-character identifier like `[PERSON_3A4F9C2B1D0E]`. The verified output appears on screen.
-3. Click `[ COPY FOR AI ]` and paste into ChatGPT, Claude, or any AI tool. The copy starts with one sentence asking the AI to keep identifiers exactly as written.
-4. **UNANONYMIZE tab:** paste the AI's answer (or drop the file it gave you) and click `[ RESTORE TEXT ]` / `[ RESTORE FILE ]`. Every identifier becomes the real value again.
+1. On ANONYMIZE, drop a file, click `[ DETECT PII ]`, review, click `[ CONFIRM AND SCRUB ]`.
+2. If the final check finds something, mask it or say why it may stay. The file is released only when nothing is open.
+3. `[ COPY FOR AI ]` copies the text with one sentence that asks the AI to keep the codes as they are.
+4. On UNANONYMIZE, pick the keys, then paste the answer or drop the file.
 
-Notes:
-
-- Leave all keys selected. Identifiers are never reused across files, so restoring against every key is safe, and it means you never have to remember which key goes with which answer.
-- The AI can lowercase identifiers, drop the brackets, escape them, relabel them (`[DONOR_...]`), or keep only the hex - all of those restore. Anything the keys can't resolve is listed in red and left as-is, never guessed.
-- To restore on another machine, copy the `.key.json` over and use `[ IMPORT KEY FILE ]`.
-
-The first time the app starts, it writes a default `endpoints.json` pointing at `http://localhost:11434` (Ollama). Use the `[ MANAGE ENDPOINTS ]` panel in the UI to add or change endpoints.
+These tabs use shorter codes with 12 characters that are never used twice, so one answer can be restored against many keys. Keys are encrypted with a key from your Mac's Keychain. To use one on another computer, export it with a passphrase and use `[ IMPORT KEY FILE ]` there.
 
 ---
 
@@ -94,12 +101,12 @@ On the managed Spark server (Family Graph runs in Kubernetes there), run it insi
 k3s kubectl -n familygraph exec -it deploy/familygraph -- node bin/family-graph.js issue-key docanonymizer roster
 ```
 
-Then in Doc Anonymizer click `[ FAMILY GRAPH: OFF ]`, enter the URL (`http://127.0.0.1:3500` when Family Graph is on the same machine, `http://[box-ip]:30500` for the managed Spark server), paste the key, pick the roster type (SCHOOL, PARISH, OTHER), `[ TEST ]`, `[ SAVE ]`. Settings live in `familygraph.json` (0600, gitignored). The key is never shown again or logged. A non-local URL is refused, with no override, because the call carries the whole roster. Changing the URL requires re-entering the key.
+Then in Doc Anonymizer click `[ FAMILY GRAPH: OFF ]`, enter the URL (`http://127.0.0.1:3500` when Family Graph is on the same machine, an `https://` address when it is anywhere else), paste the key, pick the roster type (SCHOOL, PARISH, OTHER), `[ TEST ]`, `[ SAVE ]`. Settings live in `familygraph.json` (0600, gitignored). The key is never shown again or logged. A non-local URL is refused, with no override, because the call carries the whole roster. Changing the URL requires re-entering the key.
 
-Doc Anonymizer always listens on 127.0.0.1:5000 and refuses any other Host name (a LAN name or IP in the browser gets a 403).
+The desktop app always listens on 127.0.0.1:5000 and refuses any other Host name (a LAN name or IP in the browser gets a 403).
 
-- **Managed Spark server.** Doc Anonymizer is not deployed there; only Family Graph and MissionIQ are. Run Doc Anonymizer on your Mac with a local model (Ollama) and point its Family Graph URL at `http://[box-ip]:30500`. That roster traffic crosses the school network as plain HTTP, so use it only from a staff network. The server's own AI model is not reachable from the LAN at a school site, by design.
-- **Hand-built box** with both apps side by side. Reach Doc Anonymizer from your Mac through an SSH tunnel (`ssh -L 5000:127.0.0.1:5000 [user]@[spark-host]`, then open http://127.0.0.1:5000).
+- **Managed Spark server.** Family Graph there answers on plain `http://[box-ip]:30500`. **Since version 2 the app refuses that address**, because the whole roster would cross the network unencrypted. Until that server offers https, use an SSH tunnel to it and enter the local end of the tunnel, `http://127.0.0.1:[port]`.
+- **Hand-built box** with both apps side by side. Reach Doc Anonymizer from your Mac through an SSH tunnel (`ssh -L 5000:127.0.0.1:5000 [user]@[spark-host]`, then open the launch link it printed).
 
 **What happens on a roster.**
 
@@ -119,13 +126,15 @@ A one-column sheet is sent only when its header is a name header (Name, Student 
 
 ## Tests
 
+Everything runs on made-up data, with a stand-in for the model and no network.
+
 ```bash
-cd ~/doc-anonymizer
-source .venv/bin/activate
-python -m pytest tests/ -v
+cd ~/doc-anonymizer && .venv/bin/pip install --require-hashes -r requirements/dev.lock
 ```
 
-The test suite mocks the LLM and runs against an isolated temp directory. No network or local LLM required.
+```bash
+cd ~/doc-anonymizer && .venv/bin/python -m pytest -q -n auto
+```
 
 ---
 
@@ -133,53 +142,38 @@ The test suite mocks the LLM and runs against an isolated temp directory. No net
 
 ```
 ~/doc-anonymizer/
-  run.py                 # entrypoint
-  app/
-    server.py            # Flask routes
-    config.py            # env config
-    logging_setup.py     # structured ISO/level/module logging
-    endpoints.py         # LLM endpoint manager
-    llm.py               # adapter (ollama / openai-compat)
-    extractors.py        # per-format text extraction
-    chunker.py           # token-aware chunking
-    detector.py          # LLM detection orchestrator
-    backstop.py          # deterministic detection after the LLM (patterns + recall)
-    ids.py               # 12-char ID generation + uniqueness ledger
-    mapper.py            # entity registry, one unique ID per value, replacement map
-    replacer.py          # single-pass replacement engine (used by scrub, verify, preview)
-    restorer.py          # tolerant identifier matching for AI output
-    scrubber.py          # surface replace + deep ZIP scrub
-    verifier.py          # post-scrub verification (map + regex)
-    key_files.py         # key file save/load/list/import
-    unanonymize.py       # file restore pipeline
-    github_mgr.py        # GitHub connections + push
-    familygraph.py       # Family Graph client (settings, plan, commit, lookup)
-    community.py         # community ids on spreadsheets (review items, [I…]/[F…] cells)
-    pipeline.py          # session orchestrator
-  static/
-    styles.css           # terminal-monochrome tokens (PRD 12.2)
-    app.js               # vanilla frontend
-  templates/
-    index.html           # single-page app shell
-  tests/                 # pytest suite (LLM mocked)
-  uploads/  output/  keys/   # runtime data (gitignored); keys/ also holds issued_ids.ledger
-  endpoints.json  github.json  familygraph.json  anonymizer.log   # runtime config + log (gitignored)
+  docanon/               # the core, used by all three ways to run it
+    core/                # finding, who is who, codes, checking, restoring, cases
+    formats/             # reading and writing files, text recognition
+    security/            # encryption, storage, safe connections to local servers
+    workers/             # opening untrusted files apart from everything else
+    service/             # the server: API, sign-in, jobs, workspace screens
+    connectors/          # optional: handing approved files on, outside analysis
+  app/                   # the desktop app (ANONYMIZE and UNANONYMIZE, Family Graph)
+  static/ templates/     # its screens
+  deploy/                # Docker Compose, K3s, checks for a running server
+  examples/              # a made-up host app and a made-up receiver
+  benchmarks/            # made-up files and measurements
+  requirements/          # exact, checked package lists
+  tests/
+  web/                   # the browser demo
 ```
 
 ---
 
-## Privacy contract (non-negotiable)
+## Privacy rules
 
-- The only network traffic permitted is to local LLM endpoints (localhost / RFC1918 / link-local), for spreadsheets a local or LAN Family Graph (no override, proxy settings ignored), and, on explicit user action, GitHub.
-- Document text and PII values never appear in `anonymizer.log`. Only metadata (counts, types, timings). Community ids, names, and candidate data are never logged either.
-- Files in `/uploads/` are deleted as soon as processing finishes or fails, and any leftovers are cleared at startup.
-- The app listens on 127.0.0.1 only. Requests with a foreign Host header are refused (DNS rebinding), and every state-changing request must come from the app's own page.
-- `github.json` holds the GitHub PAT and is in `.gitignore`. Never commit it.
-- Download and GitHub push are blocked until the post-scrub verification pass returns zero residual matches.
+- The app talks only to a model on this machine or, over https, on your own network. For rosters it can also talk to your own Family Graph. Proxy settings are ignored and redirects are refused.
+- Mappings are encrypted on disk. Working copies are deleted when a run ends, fails or is cancelled.
+- Logs have counts, times and error names. Never text, names or codes.
+- The desktop app answers only on 127.0.0.1, only to the link it prints at start, and only to its own page.
+- GitHub push exists only for development with made-up files, behind `DOCANON_DEV_GITHUB_EXPORT=1`.
 
 ---
 
-## Web edition (Netlify)
+## Web edition (a demo)
+
+**Not approved for sensitive files.** It matches patterns only, has no model, no final check of the finished file, and no who-is-who questions. Use it to show the idea, with made-up data.
 
 `web/index.html` is a second, standalone version of the tool - one HTML file
 with zero dependencies that runs entirely inside the browser tab. Nothing is
@@ -221,7 +215,7 @@ Option A - drag and drop, no account linking:
 Option B - connect the repo (auto-redeploys when the code changes):
 
 1. Netlify dashboard: Add new site > Import an existing project
-2. Pick GitHub and select `christreadaway/docanonymizer`
+2. Pick GitHub and select `ClaritasEDU/docanonymizer`
 3. Netlify reads `netlify.toml` automatically (publish dir: `web`, no build command)
 4. Deploy
 
