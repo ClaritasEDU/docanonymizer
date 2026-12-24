@@ -12,35 +12,11 @@ import logging
 import logging.handlers
 import os
 import sys
-import time
 from typing import Optional
 
+from docanon.logs import SafeFormatter
+
 from .config import LOG_FILE, LOG_LEVEL
-
-
-class _ZuluFormatter(logging.Formatter):
-    """ISO-8601 UTC timestamp with `Z` suffix."""
-
-    converter = time.gmtime
-
-    def formatTime(self, record: logging.LogRecord, datefmt: Optional[str] = None) -> str:
-        ct = self.converter(record.created)
-        return time.strftime("%Y-%m-%dT%H:%M:%SZ", ct)
-
-
-_FORMAT = "%(asctime)s [%(levelname)s] [%(module_label)s] %(message)s"
-
-
-class _SafeFormatter(_ZuluFormatter):
-    """Tracebacks as file:line only. The message of a foreign exception and the
-    source lines around it can quote the document being read."""
-
-    def formatException(self, ei) -> str:
-        from docanon.security.redact import safe_traceback
-        return safe_traceback(ei[1]) if ei and ei[1] else ""
-
-    def formatStack(self, stack_info) -> str:
-        return ""
 
 
 class _ModuleLabelAdapter(logging.LoggerAdapter):
@@ -66,7 +42,7 @@ def _configure_root() -> None:
     for h in list(root.handlers):
         root.removeHandler(h)
 
-    fmt = _SafeFormatter(_FORMAT)
+    fmt = SafeFormatter()
 
     file_h = logging.handlers.RotatingFileHandler(LOG_FILE, encoding="utf-8", maxBytes=5_000_000, backupCount=3)
     try:

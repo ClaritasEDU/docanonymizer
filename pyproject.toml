@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "docanon"
+description = "Replace personal data in documents with case-scoped tokens, check the result, and restore it later. Local only."
+readme = "README.md"
+requires-python = ">=3.11"
+dynamic = ["version"]
+# The base has no web server and opens no connection by itself.
+dependencies = [
+  "cryptography>=43",
+  "requests>=2.31,<3",
+  "openpyxl>=3.1.5,<4",
+  "python-docx>=1.1.2,<2",
+  "python-pptx>=1.0.2,<2",
+  "pdfplumber>=0.11.4,<1",
+  "pypdfium2>=4.30,<6",
+  "pillow>=11",
+  "lxml>=5.3",
+]
+
+[project.optional-dependencies]
+keychain = ["keyring>=25,<27"]
+ner = ["spacy>=3.8,<4"]
+service = ["flask>=3.0.3,<4", "waitress>=3.0.1,<4"]
+desktop = ["flask>=3.0.3,<4", "python-dotenv>=1,<2", "keyring>=25,<27"]
+dev = ["pytest>=8", "pytest-xdist>=3", "ruff>=0.8", "pip-audit>=2.7"]
+
+[project.scripts]
+docanon = "docanon.cli:main"
+docanon-service = "docanon.service.app:main"
+docanon-parser = "docanon.workers.server:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "docanon.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["docanon*"]
+
+[tool.setuptools.package-data]
+docanon = ["data/*.txt", "service/static/*", "service/openapi.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 140
+target-version = "py311"
+extend-exclude = ["app/restorer.py"]
+
+[tool.ruff.lint]
+select = ["E9", "F", "S102", "S307", "S501", "S602", "S605"]

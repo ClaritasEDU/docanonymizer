@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import logging
 import secrets
 import tempfile
 import threading
@@ -19,6 +20,7 @@ from typing import Callable, Iterable, Optional
 
 from . import identity as idn
 from . import normalize as nz
+from ..security.redact import safe_traceback
 from .access import LOCAL, Actor, require
 from .detect import _COMMON, Finding, Model, NameModel, detect
 from .errors import Cancelled, Conflict, DocAnonError, ModelError, NotAuthorized, NotFound, ReleaseBlocked
@@ -26,8 +28,10 @@ from .ir import NEEDS_DECISION, Document, edited
 from .policy import KEEP, PROFILES, REMOVE, YEAR, Policy, coarsen_year
 from .release import SCHEMA, Signer, digest, iso, now, parse
 from .restore import Report, restore_document, restore_text
-from .tokens import TOKEN_RE, TYPES, make, new_hex
+from .tokens import TYPES, make, new_hex
 from .verify import READY, Issue, issue, state_of, verify
+
+log = logging.getLogger("docanon.engine")          # opaque ids, counts and codes only
 
 RECORDS = ("ir", "found", "lineage", "artifact", "draft")
 REASONS = {"public_information": "Already public", "not_personal": "Not personal information",
@@ -76,6 +80,7 @@ class Engine:
     def _save(self, case: dict, actor: Actor, event: str = "", **info) -> None:
         if event:
             case["audit"].append({"at": iso(now()), "by": actor.id, "event": event, **info})
+            log.info("case=%s %s%s", case["id"][:9], event, "".join(f" {k}={v}" for k, v in info.items() if k != "previous"))
         self.store.put("case", case["id"], case, case["owner"])
 
     def _put(self, kind: str, case: dict, rid: str, payload) -> None:
@@ -263,6 +268,9 @@ class Engine:
         except BaseException as exc:
             with self._lock(cid):
                 self._cancel.discard((cid, did))
+                if not isinstance(exc, Cancelled):
+                    log.warning("case=%s document=%s failed: %s", cid[:9], did[:9],
+                                exc.code if isinstance(exc, DocAnonError) else safe_traceback(exc))
                 c = self.store.get("case", cid)
                 if c and did in c["docs"]:
                     if isinstance(exc, Cancelled):
@@ -625,6 +633,28 @@ class Engine:
             d.pop("release", None)
             self._save(c, actor, "revoked", document=did)
 
+    def receipt(self, cid: str, *, actor: Actor = LOCAL) -> dict:
+        """What was checked, decided and approved, safe to file or share:
+        no names, no values, no file names, no user names, no tokens."""
+        c = self._case(cid, actor, "read")
+        who: dict[str, str] = {}
+        docs = []
+        for did, d in c["docs"].items():
+            art = self.store.get("artifact", did)
+            found = self._found(did)
+            ir = self.store.get("ir", did)
+            docs.append({"document": d["label"], "source_type": d["source_type"], "source_digest": d["source_digest"],
+                         "status": d["status"], "state": d["state"], "error": d["error"], "found_by": _by_source(found),
+                         "found": _counts(found), "coverage": [{k: x[k] for k in ("what", "status", "count", "where", "detail")}
+                                                               for x in (ir or {}).get("coverage", [])],
+                         "release": art["manifest"] if art and d["status"] == "approved" else None})
+        return {"schema": "docanon-receipt/1", "created_at": iso(now()), "profile": c["profile"],
+                "policy_version": self.profiles[c["profile"]].version, "case_created_at": c["created_at"], "expires_at": c["expires_at"],
+                "documents": docs, "kept_values": [{"type": x["type"], "reason": x["reason"], "at": x["at"]} for x in c["dispositions"]],
+                "identity_decisions": len(c["decisions"]),
+                "events": [{"at": a["at"], "event": a["event"], "by": who.setdefault(a["by"], f"user {len(who) + 1}")} for a in c["audit"]],
+                "notice": "Shows what was checked. It is not a statement that the files are anonymous or meet a law."}
+
     def find_release(self, rid: str, *, actor: Actor = LOCAL) -> tuple[str, str]:
         for cid in self.store.ids("case"):
             c = self.store.get("case", cid)
@@ -667,6 +697,36 @@ class Engine:
             c = self._case(cid, actor, "restore")
             self._save(c, actor, "restored_file", restored=rep.restored, unresolved=len(rep.unresolved))
         return out, tg, rep
+
+    # ------------------------------------------------------------------ analysis on this machine
+
+    def _approved_docs(self, cid: str, actor: Actor, dids: Iterable[str] = ()) -> list[tuple[str, Document]]:
+        """The approved files read back: analysis sees what was released, and
+        nothing of the original."""
+        from .verify import reopen
+        c = self._case(cid, actor, "read")
+        ids = list(dids) or [k for k, d in c["docs"].items() if d["status"] == "approved"]
+        if not ids:
+            raise ReleaseBlocked("approve at least one document first", code="not_approved")
+        out = []
+        for did in ids:
+            data, man = self.artifact(cid, did, actor=actor)
+            out.append((self._doc(c, did)["label"], reopen(data, man["target"], self.limits)))
+        return out
+
+    def ask(self, cid: str, question: str, *, documents: Iterable[str] = (), actor: Actor = LOCAL) -> dict:
+        """A question in words, answered by the local model with citations."""
+        from ..analysis import ask
+        return ask(question, self._approved_docs(cid, actor, documents), self.model)
+
+    def calculate(self, cid: str, op: dict, *, documents: Iterable[str] = (), actor: Actor = LOCAL) -> dict:
+        """A typed calculation. No model involved."""
+        from ..analysis import calculate, catalog
+        return calculate(catalog(self._approved_docs(cid, actor, documents)), op)
+
+    def tables(self, cid: str, *, documents: Iterable[str] = (), actor: Actor = LOCAL) -> list[dict]:
+        from ..analysis import catalog
+        return [{k: v for k, v in t.items() if not k.startswith("_")} for t in catalog(self._approved_docs(cid, actor, documents))]
 
     # ------------------------------------------------------------------ portability
 
@@ -732,6 +792,13 @@ def _counts(found: list[Finding]) -> dict[str, int]:
     out: dict[str, int] = {}
     for f in found:
         out[f.type] = out.get(f.type, 0) + 1
+    return dict(sorted(out.items()))
+
+
+def _by_source(found: list[Finding]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for f in found:
+        out[f.source] = out.get(f.source, 0) + 1
     return dict(sorted(out.items()))
 
 

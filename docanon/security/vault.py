@@ -175,7 +175,7 @@ class StaticKey:
     name = "injected"
 
     def __init__(self, key: Optional[bytes] = None):
-        self._key = key or secrets.token_bytes(32)
+        self._key = secrets.token_bytes(32) if key is None else bytes(key)
         if len(self._key) != 32:
             raise ValueError("the key must be 32 bytes")
 

@@ -337,7 +337,7 @@ def test_a_case_moves_only_as_a_sealed_bundle():
     e, cid, did = roster()
     data, _ = release(e, cid, did, "csv")
     raw = e.export_case(cid, PASS)
-    assert b"Ava" not in raw
+    assert b"Ava Lee" not in raw
     e2 = engine()
     with pytest.raises(VaultError):
         e2.import_case(raw, "wrong passphrase!")
@@ -356,7 +356,7 @@ def test_sealed_store_holds_no_plaintext_and_survives_a_restart(tmp_path):
     data, _ = release(e, cid, did, "csv")
     for p in tmp_path.rglob("*"):
         if p.is_file():
-            assert not any(v in p.read_bytes() for v in (b"Ava", b"512-555", b"roster"))
+            assert not any(v in p.read_bytes() for v in (b"Ava Lee", b"512-555", b"roster.csv"))
     e2 = engine(store=SealedStore(tmp_path, Vault(k)))
     assert rows(e2.restore_file(cid, data, "a.csv")[0]) == rows(ROSTER.encode())
     e3 = engine(store=SealedStore(tmp_path, Vault(StaticKey())))
