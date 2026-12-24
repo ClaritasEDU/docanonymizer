@@ -84,6 +84,8 @@ The description is in `docanon/service/openapi.json`, and at `/v1/openapi.json` 
 
 A product signs in with a **service token** that an administrator makes in the workspace. A token can only collect files that a person approved and granted. It cannot read originals, reviews or restored text.
 
+Python products can use `docanon.client.Client`, a small client for sign-in, files, jobs, approvals and collecting. Everything else can use any HTTPS client.
+
 Errors always look like `{"error": {"code": "...", "message": "..."}}`. Act on `code`.
 
 ## Receiving approved files (handoff)
