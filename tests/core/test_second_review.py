@@ -229,3 +229,25 @@ def test_17_made_up_tokens_are_reported():
         text, rep = e.restore_text(c, f"x {bad} y")
         assert rep.unresolved and text == f"x {bad} y", bad
     assert e.restore_text(c, "phone_number and [SECRET REMOVED] and invoice 5124403981")[1].unresolved == []
+
+
+def test_a_model_that_never_stops_gets_less_text_at_a_time():
+    from docanon.core.errors import ModelError
+    from docanon.models import _room
+
+    class Loops:
+        name, seen = "loops", []
+
+        def complete(self, prompt, schema=None):
+            body = prompt.split("<<<DOCUMENT")[1]
+            if body.count("Zyx") > 1:
+                raise ModelError("cut", code="model_truncated")
+            self.seen.append(body)
+            return '[{"text": "Zyx Qar", "type": "PERSON"}]'
+    e = engine(model=Loops())
+    c = e.create_case()
+    d = e.run(c, b"Zyx Qar one\nZyx Qar two\nZyx Qar three\n", "a.txt")
+    assert len(Loops.seen) == 3 and len(out(e, c, d)[1]) == 3
+    with pytest.raises(ModelError):
+        e.run(c, b"Zyx Qar and Zyx Qar", "b.txt")
+    assert 256 <= _room("x" * 7000, 8192, {}) <= 4096 and _room("x" * 7000, 8192, {"a": 1}) < 4000

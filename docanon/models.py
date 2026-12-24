@@ -51,7 +51,7 @@ class OllamaModel(_Client):
 
     def complete(self, prompt: str, schema: Optional[dict] = None) -> str:
         body = {"model": self.name, "prompt": prompt, "stream": True,
-                "options": {"temperature": 0, "num_ctx": self._ctx, "num_predict": -1}}
+                "options": {"temperature": 0, "num_ctx": self._ctx, "num_predict": _room(prompt, self._ctx, schema)}}
         if schema:
             body["format"] = schema
         out, done = [], None
@@ -73,7 +73,7 @@ class OpenAIModel(_Client):
     _ping = "/v1/models"
 
     def complete(self, prompt: str, schema: Optional[dict] = None) -> str:
-        body = {"model": self.name, "stream": True, "temperature": 0,
+        body = {"model": self.name, "stream": True, "temperature": 0, "max_tokens": _room(prompt, self._ctx, schema),
                 "messages": [{"role": "user", "content": prompt}]}
         if schema:
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}
@@ -92,6 +92,13 @@ class OpenAIModel(_Client):
             out.append((ch.get("delta") or {}).get("content") or "")
             done = ch.get("finish_reason") or done
         return _finished("".join(out), done)
+
+
+def _room(prompt: str, ctx: int, schema) -> int:
+    """Longest answer to wait for. Small models can repeat themselves without
+    end; a list of what is in a text is never much longer than the text."""
+    room = len(prompt) // 2 + 256 if schema else 4096
+    return max(256, min(room, 4096, ctx - len(prompt) // 4))
 
 
 def _finished(text: str, reason: Optional[str]) -> str:

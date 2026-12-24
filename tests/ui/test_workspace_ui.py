@@ -30,7 +30,10 @@ class FakeModel(BaseHTTPRequestHandler):
         self.out({"models": []})
 
     def do_POST(self):
-        t = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["prompt"]
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/api/show":                        # "does this model run here?"
+            return self.out({})
+        t = body["prompt"]
         a = {"kind": "calculation", "op": "average", "table": 0, "column": "Score"} if "You choose how" in t \
             else [{"type": "PERSON", "text": n} for n in NAMES if n in t]
         self.out({"response": json.dumps(a), "done": True, "done_reason": "stop"})

@@ -628,16 +628,27 @@ def model_findings(doc: Document, model: Model, *, chunk_chars: int = 6000, atte
                 size += len(p[1]) + 1
     out: list[Finding] = []
     chunks = [c for c in chunks if c]
-    for n, ch in enumerate(chunks, 1):
+
+    def ask(ch: list) -> list[dict]:
         text = "\n".join(line for _, line in ch)
-        items = None
         for _ in range(attempts):
-            raw = model.complete(_PROMPT.format(types=", ".join(types), nonce=secrets.token_hex(6), chunk=text), schema)
+            try:
+                raw = model.complete(_PROMPT.format(types=", ".join(types), nonce=secrets.token_hex(6), chunk=text), schema)
+            except ModelError as exc:
+                # The answer was cut off: too much to list, or a model that
+                # repeats itself. Half the lines at a time.
+                if exc.code != "model_truncated" or len(ch) < 2:
+                    raise
+                k = len(ch) // 2
+                return ask(ch[:k]) + ask(ch[k:])
             items = _parse_answer(raw)
             if items is not None:
-                break
-        if items is None:
-            raise ModelError("the local model did not return a usable answer for part of the document")
+                return items
+        raise ModelError("the local model did not return a usable answer for part of the document")
+
+    for n, ch in enumerate(chunks, 1):
+        text = "\n".join(line for _, line in ch)
+        items = ask(ch)
         for it in items:
             v, tag = it["text"].strip(), it["type"]
             if len(v) < 2 or v not in text:
