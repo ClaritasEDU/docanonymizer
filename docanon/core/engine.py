@@ -45,7 +45,8 @@ def _new(prefix: str) -> str:
 class Engine:
     def __init__(self, store, *, model: Optional[Model] = None, ner: Optional[NameModel] = None,
                  reader: Optional[Callable] = None, limits=None, require_model: bool = True,
-                 profiles: Optional[dict[str, Policy]] = None, ocr_lang: str = "eng", release_days: int = 7):
+                 profiles: Optional[dict[str, Policy]] = None, ocr_lang: str = "eng", release_days: int = 7,
+                 evidence: Optional[Callable[[list[dict]], dict[str, str]]] = None):
         from ..formats.limits import Limits
         self.store, self.model, self.ner = store, model, ner
         self.limits = limits or Limits()
@@ -53,6 +54,7 @@ class Engine:
         self.profiles = {**PROFILES, **(profiles or {})}
         self.ocr_lang, self.release_days = ocr_lang, release_days
         self._reader = reader or self._read_here
+        self._evidence = evidence                            # optional directory lookup; adds evidence, never decides alone
         self._locks: dict[str, threading.RLock] = {}
         self._guard = threading.Lock()
         self._cancel: set[tuple[str, str]] = set()
@@ -264,6 +266,7 @@ class Engine:
             if self.model is None:
                 from .ir import LOW_CONFIDENCE
                 ir.note("local model", LOW_CONFIDENCE, detail="not used - names written unusually may have been missed")
+            known = self._look_up(cid, did, ir, found) if self._evidence else {}
             tick("saving", 1, 1)
         except BaseException as exc:
             with self._lock(cid):
@@ -290,9 +293,22 @@ class Engine:
             tg = default_target(ir)
             opts = [t for t in TARGETS[ir.family] if not (t == "csv" and len(ir.sections) > 1)]
             c["docs"][did].update(status="review", state=None, target=tg, targets=opts, progress=None)
+            c.setdefault("registry", {}).update(known)
             c["rev"] += 1
             self._save(c, actor, "document_processed", document=did, findings=len(found))
         return "review"
+
+    def _look_up(self, cid: str, did: str, ir: Document, found: list[Finding]) -> dict[str, str]:
+        """Ask the optional directory. Any failure means "nothing known"."""
+        ms = idn.mentions_of(did, ir, found)
+        try:
+            got = self._evidence([{"id": m.id, "record": m.record, "name": m.full or m.text, "role": m.role, "birth_date": m.dob,
+                                   "email": m.evidence.get("email", []), "phone": m.evidence.get("phone", [])} for m in ms if not m.partial])
+            ids = {m.id for m in ms}
+            return {k: str(v)[:64] for k, v in got.items() if k in ids and v}
+        except Exception as exc:
+            log.warning("case=%s directory lookup failed, matching without it: %s", cid[:9], type(exc).__name__)
+            return {}
 
     def run(self, cid: str, data: bytes, name: str, *, actor: Actor = LOCAL, terms=()) -> str:
         """add_document + process, for callers that can wait."""
@@ -318,6 +334,9 @@ class Engine:
         ms: list[idn.Mention] = []
         for did in self._ready_docs(c):
             ms += idn.mentions_of(did, self._ir(did), self._found(did))
+        for m in ms:
+            if m.id in c.get("registry", {}):
+                m.ids["directory"] = c["registry"][m.id]
         return ms, idn.resolve(ms, c["decisions"])
 
     def _assign(self, c: dict, ms: list[idn.Mention], res: idn.Resolution) -> dict[str, str]:
@@ -664,6 +683,38 @@ class Engine:
                     return cid, did
         raise NotFound()
 
+    def find_document(self, did: str, *, actor: Actor = LOCAL) -> str:
+        for cid in self.store.ids("case"):
+            c = self.store.get("case", cid)
+            if c and did in c["docs"]:
+                require(actor, "read", c)
+                return cid
+        raise NotFound()
+
+    def list_meta(self, *, actor: Actor) -> list[dict]:
+        """For an administrator: what exists and when it goes, no content."""
+        require(actor, "list_meta")
+        cs = [self.store.get("case", cid) for cid in self.store.ids("case")]
+        return [{"id": c["id"], "profile": c["profile"], "documents": len(c["docs"]), "created_at": c["created_at"],
+                 "expires_at": c["expires_at"]} for c in cs if c]
+
+    def check_outgoing(self, cid: str, text: str, *, actor: Actor = LOCAL) -> list[dict]:
+        """Text a person typed to go along with an approved file: does it hold
+        anything personal? Checked against this case and by pattern."""
+        from .ir import Block, Section
+        c = self._case(cid, actor, "release")
+        known = {(t["type"], t["display"]) for t in c["tokens"].values()}
+        known |= {(f.type, f.text) for did in self._ready_docs(c) for f in self._found(did)}
+        # One name is enough to point at a person.
+        known |= {("PERSON", w) for t, x in list(known) if t == "PERSON" for w in x.split() if len(w) > 2 and nz.squash(w) not in _COMMON}
+        doc = Document("txt", "text", [Section("s1", "body", blocks=[Block(f"s1/b{i}", x) for i, x in enumerate(text.splitlines())])])
+        return [{"line": int(f.loc[4:]) + 1, "start": f.start, "end": f.end, "type": f.type}
+                for f in detect(doc, model=None, terms=[k for k in known if len(k[1].strip()) > 1], ner=self.ner)
+                if self.profiles[c["profile"]].action(f.type) != KEEP]
+
+    def sign(self, message: dict) -> dict:
+        return self._signer().sign(message)
+
     # ------------------------------------------------------------------ restore
 
     def _tokens(self, c: dict) -> dict[str, dict]:
@@ -770,6 +821,7 @@ class Engine:
                 ms_old.update({idn._mid(d, f): idn._mid(nd, f) for f in fs if f.type == "PERSON"})
         c["docs"] = {remap[k]: v for k, v in c["docs"].items()}
         c["people"] = {ms_old.get(k, k): v for k, v in c["people"].items()}
+        c["registry"] = {ms_old.get(k, k): v for k, v in c.get("registry", {}).items()}
         for x in c["decisions"]:
             x["mentions"] = [ms_old.get(i, i) for i in x["mentions"]]
             x["target"] = ms_old.get(x.get("target"), x.get("target"))

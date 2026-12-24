@@ -15,7 +15,7 @@ _PUBLIC = {
     "Actor": "core.access", "Policy": "core.policy", "verify_release": "core.release", "Limits": "formats.limits",
     "MemoryStore": "security.store", "Store": "security.store", "SealedStore": "security.vault", "Vault": "security.vault",
     "StaticKey": "security.vault", "FileKey": "security.vault", "OllamaModel": "models", "OpenAIModel": "models",
-    "SpacyNames": "core.detect", "IsolatedReader": "workers.isolated", "RemoteReader": "workers.isolated",
+    "SpacyNames": "core.detect", "FamilyGraphEvidence": "connectors.familygraph", "IsolatedReader": "workers.isolated", "RemoteReader": "workers.isolated",
 }
 __all__ = [*_PUBLIC, "API_VERSION", "__version__"]
 

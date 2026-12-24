@@ -1,0 +1,2382 @@
+{
+ "openapi": "3.1.0",
+ "info": {
+  "title": "DocAnonymizer",
+  "version": "1.0",
+  "description": "Within version 1, fields and paths are only added. A breaking change gets /v2."
+ },
+ "security": [
+  {
+   "token": []
+  },
+  {
+   "session": []
+  }
+ ],
+ "paths": {
+  "/v1/info": {
+   "get": {
+    "operationId": "info",
+    "summary": "Version, formats, profiles and what this installation offers",
+    "parameters": [],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/public-key": {
+   "get": {
+    "operationId": "public_key",
+    "summary": "The key that verifies releases and handoffs from this installation",
+    "parameters": [],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/cases": {
+   "get": {
+    "operationId": "cases",
+    "summary": "Your cases and those shared with you",
+    "parameters": [],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "post": {
+    "operationId": "create_case",
+    "summary": "Start a case. Tokens mean something only inside one case",
+    "parameters": [
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "description": "Roles: operator.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "profile": {
+          "type": "string",
+          "maxLength": 40
+         },
+         "label": {
+          "type": "string",
+          "maxLength": 80
+         },
+         "retention_days": {
+          "type": "integer",
+          "maximum": 365
+         }
+        },
+        "required": []
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/cases/{cid}": {
+   "get": {
+    "operationId": "case",
+    "summary": "One case and its documents",
+    "parameters": [
+     {
+      "name": "cid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "delete": {
+    "operationId": "delete_case",
+    "summary": "Delete the case, its files and its mapping. Restoring is impossible afterwards",
+    "parameters": [
+     {
+      "name": "cid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/cases/{cid}/documents": {
+   "post": {
+    "operationId": "add_document",
+    "summary": "Add a file (request body) and start reading it",
+    "parameters": [
+     {
+      "name": "cid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "X-Document-Name",
+      "in": "header",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "File name, percent-encoded. A header, so it stays out of proxy logs."
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "description": "Roles: operator, reviewer.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/octet-stream": {
+       "schema": {
+        "type": "string",
+        "format": "binary"
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/cases/{cid}/documents/{did}": {
+   "delete": {
+    "operationId": "remove_document",
+    "summary": "Remove a document, or stop reading it",
+    "parameters": [
+     {
+      "name": "cid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "did",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/cases/{cid}/review": {
+   "get": {
+    "operationId": "review",
+    "summary": "Source text, findings, people and open questions. Personal data",
+    "parameters": [
+     {
+      "name": "cid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/cases/{cid}/decisions": {
+   "post": {
+    "operationId": "decide",
+    "summary": "Answer an identity question: same, different, unknown, undo, or leave_unknown for all",
+    "parameters": [
+     {
+      "name": "cid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "description": "Roles: operator, reviewer.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "action": {
+          "type": "string",
+          "maxLength": 20
+         },
+         "mentions": {
+          "type": "array",
+          "maxItems": 100000,
+          "items": {}
+         },
+         "target": {
+          "type": "string",
+          "maxLength": 200
+         },
+         "item": {
+          "type": "string",
+          "maxLength": 200
+         },
+         "whole_person": {
+          "type": "boolean"
+         },
+         "each": {
+          "type": "boolean"
+         }
+        },
+        "required": [
+         "action"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/cases/{cid}/masks": {
+   "post": {
+    "operationId": "mask",
+    "summary": "Mask a value that was missed, in every document of the case",
+    "parameters": [
+     {
+      "name": "cid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "description": "Roles: operator, reviewer.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "text": {
+          "type": "string",
+          "maxLength": 500
+         },
+         "type": {
+          "type": "string",
+          "maxLength": 20
+         }
+        },
+        "required": [
+         "text",
+         "type"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/documents/{did}/acceptances": {
+   "post": {
+    "operationId": "accept",
+    "summary": "Keep a flagged value, with a reason",
+    "parameters": [
+     {
+      "name": "did",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "description": "Roles: operator, reviewer.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "text": {
+          "type": "string",
+          "maxLength": 2000
+         },
+         "type": {
+          "type": "string",
+          "maxLength": 20
+         },
+         "reason": {
+          "type": "string",
+          "maxLength": 40
+         }
+        },
+        "required": [
+         "text",
+         "type",
+         "reason"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/documents/{did}/coverage": {
+   "post": {
+    "operationId": "coverage",
+    "summary": "I compared the parts that could not be read reliably with the original",
+    "parameters": [
+     {
+      "name": "did",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "description": "Roles: operator, reviewer.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "checked": {
+          "type": "boolean"
+         }
+        },
+        "required": [
+         "checked"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/documents/{did}/build": {
+   "post": {
+    "operationId": "build",
+    "summary": "Write the sanitized file and verify it. Nothing is released yet",
+    "parameters": [
+     {
+      "name": "did",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "description": "Roles: operator, reviewer.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "target": {
+          "type": "string",
+          "maxLength": 10
+         }
+        },
+        "required": []
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/documents/{did}/preview": {
+   "get": {
+    "operationId": "preview",
+    "summary": "The sanitized text by place",
+    "parameters": [
+     {
+      "name": "did",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/releases/{did}/approve": {
+   "post": {
+    "operationId": "approve",
+    "summary": "Approve exactly the bytes with this digest. {did} is the document id; the answer holds the release id",
+    "parameters": [
+     {
+      "name": "did",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "description": "Roles: operator, reviewer.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "digest": {
+          "type": "string",
+          "maxLength": 80
+         }
+        },
+        "required": [
+         "digest"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/releases/{rid}": {
+   "get": {
+    "operationId": "manifest",
+    "summary": "The signed manifest",
+    "parameters": [
+     {
+      "name": "rid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/releases/{rid}/artifact": {
+   "get": {
+    "operationId": "artifact",
+    "summary": "The approved bytes, exactly",
+    "parameters": [
+     {
+      "name": "rid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/octet-stream": {
+        "schema": {
+         "type": "string",
+         "format": "binary"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/releases/{rid}/prompt": {
+   "get": {
+    "operationId": "prompt",
+    "summary": "Text to paste beside the file in an AI chat. No personal data",
+    "parameters": [
+     {
+      "name": "rid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/releases/{rid}/revoke": {
+   "post": {
+    "operationId": "revoke",
+    "summary": "Withdraw an approval. Copies already downloaded are out of reach",
+    "parameters": [
+     {
+      "name": "rid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {},
+        "required": []
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/jobs": {
+   "post": {
+    "operationId": "job",
+    "summary": "Analyze approved files on this machine: a question in words, or a typed calculation",
+    "parameters": [
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "description": "Roles: operator, reviewer, restorer.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "intent": {
+          "type": "string",
+          "maxLength": 20
+         },
+         "case": {
+          "type": "string",
+          "maxLength": 40
+         },
+         "documents": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {}
+         },
+         "question": {
+          "type": "string",
+          "maxLength": 2000
+         },
+         "operation": {
+          "type": "object"
+         }
+        },
+        "required": [
+         "intent",
+         "case"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/cases/{cid}/tables": {
+   "get": {
+    "operationId": "tables",
+    "summary": "Tables in the approved files that a calculation can use",
+    "parameters": [
+     {
+      "name": "cid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/jobs/{jid}": {
+   "get": {
+    "operationId": "job_state",
+    "summary": "Progress and result",
+    "parameters": [
+     {
+      "name": "jid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "delete": {
+    "operationId": "cancel_job",
+    "summary": "Stop a job",
+    "parameters": [
+     {
+      "name": "jid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/jobs/{jid}/output": {
+   "get": {
+    "operationId": "job_output",
+    "summary": "The restored file. Personal data. Handed out once",
+    "parameters": [
+     {
+      "name": "jid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/octet-stream": {
+        "schema": {
+         "type": "string",
+         "format": "binary"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/restorations": {
+   "post": {
+    "operationId": "restore_text",
+    "summary": "Put the originals back into a pasted answer. The result is personal data",
+    "parameters": [],
+    "description": "Roles: operator, restorer.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "case": {
+          "type": "string",
+          "maxLength": 40
+         },
+         "text": {
+          "type": "string",
+          "maxLength": 5000000
+         }
+        },
+        "required": [
+         "case",
+         "text"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/restorations/{cid}/file": {
+   "post": {
+    "operationId": "restore_file",
+    "summary": "Put the originals back into a returned file. Collect it from the job",
+    "parameters": [
+     {
+      "name": "cid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "X-Document-Name",
+      "in": "header",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "File name, percent-encoded. A header, so it stays out of proxy logs."
+     }
+    ],
+    "description": "Roles: operator, restorer.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/octet-stream": {
+       "schema": {
+        "type": "string",
+        "format": "binary"
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/cases/{cid}/receipt": {
+   "get": {
+    "operationId": "receipt",
+    "summary": "Audit receipt without personal data",
+    "parameters": [
+     {
+      "name": "cid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/cases/{cid}/export": {
+   "post": {
+    "operationId": "export",
+    "summary": "The whole case, sealed with a passphrase",
+    "parameters": [
+     {
+      "name": "cid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "description": "Roles: operator.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "passphrase": {
+          "type": "string",
+          "maxLength": 500
+         }
+        },
+        "required": [
+         "passphrase"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/octet-stream": {
+        "schema": {
+         "type": "string",
+         "format": "binary"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/cases/import": {
+   "post": {
+    "operationId": "import",
+    "summary": "Open a sealed case. The passphrase goes in X-Passphrase, percent-encoded",
+    "parameters": [
+     {
+      "name": "X-Document-Name",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "File name, percent-encoded. A header, so it stays out of proxy logs."
+     }
+    ],
+    "description": "Roles: operator.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/octet-stream": {
+       "schema": {
+        "type": "string",
+        "format": "binary"
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/dictionary": {
+   "get": {
+    "operationId": "dictionary",
+    "summary": "Your private word list: always masked, encrypted, never leaves",
+    "parameters": [],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "put": {
+    "operationId": "set_dictionary",
+    "summary": "Replace your private word list: [[type, text], ...]",
+    "parameters": [],
+    "description": "Roles: operator, reviewer.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "terms": {
+          "type": "array",
+          "maxItems": 5000,
+          "items": {}
+         }
+        },
+        "required": [
+         "terms"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/cases/{cid}/grants": {
+   "post": {
+    "operationId": "grant",
+    "summary": "Let another user or service token use this case. An empty list takes it back",
+    "parameters": [
+     {
+      "name": "cid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "description": "Roles: operator.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "user": {
+          "type": "string",
+          "maxLength": 80
+         },
+         "actions": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {}
+         }
+        },
+        "required": [
+         "user",
+         "actions"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/handoffs": {
+   "post": {
+    "operationId": "handoff",
+    "summary": "Offer or send one approved file to one enrolled destination",
+    "parameters": [
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "description": "Roles: operator, reviewer.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "release": {
+          "type": "string",
+          "maxLength": 40
+         },
+         "destination": {
+          "type": "string",
+          "maxLength": 40
+         },
+         "digest": {
+          "type": "string",
+          "maxLength": 80
+         }
+        },
+        "required": [
+         "release",
+         "destination",
+         "digest"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/handoffs/{hid}": {
+   "get": {
+    "operationId": "handoff_state",
+    "summary": "Status and receipt",
+    "parameters": [
+     {
+      "name": "hid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/handoffs/{hid}/retry": {
+   "post": {
+    "operationId": "handoff_retry",
+    "summary": "Send again after a failure. The destination drops a repeat",
+    "parameters": [
+     {
+      "name": "hid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {},
+        "required": []
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/handoffs/collect": {
+   "post": {
+    "operationId": "collect",
+    "summary": "For the destination, with its own service token: fetch the file once",
+    "parameters": [],
+    "description": "Roles: service.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "reference": {
+          "type": "string",
+          "maxLength": 200
+         }
+        },
+        "required": [
+         "reference"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/external-analyses": {
+   "post": {
+    "operationId": "external",
+    "summary": "Send an approved file and a question to an enrolled outside service. Off unless configured",
+    "parameters": [],
+    "description": "Roles: operator.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "release": {
+          "type": "string",
+          "maxLength": 40
+         },
+         "destination": {
+          "type": "string",
+          "maxLength": 40
+         },
+         "question": {
+          "type": "string",
+          "maxLength": 4000
+         },
+         "digest": {
+          "type": "string",
+          "maxLength": 80
+         }
+        },
+        "required": [
+         "release",
+         "destination",
+         "question",
+         "digest"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/admin/users": {
+   "get": {
+    "operationId": "users",
+    "summary": "Accounts",
+    "parameters": [],
+    "description": "Roles: administrator.",
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "post": {
+    "operationId": "add_user",
+    "summary": "Add an account",
+    "parameters": [],
+    "description": "Roles: administrator.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "name": {
+          "type": "string",
+          "maxLength": 40
+         },
+         "password": {
+          "type": "string",
+          "maxLength": 256
+         },
+         "roles": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {}
+         }
+        },
+        "required": [
+         "name",
+         "password",
+         "roles"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/admin/users/{name}": {
+   "post": {
+    "operationId": "change_user",
+    "summary": "Change an account. It is signed out everywhere",
+    "parameters": [
+     {
+      "name": "name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "description": "Roles: administrator.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "password": {
+          "type": "string",
+          "maxLength": 256
+         },
+         "roles": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {}
+         },
+         "disabled": {
+          "type": "boolean"
+         }
+        },
+        "required": []
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/session/password": {
+   "post": {
+    "operationId": "own_password",
+    "summary": "Change your own password",
+    "parameters": [],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "old": {
+          "type": "string",
+          "maxLength": 256
+         },
+         "new": {
+          "type": "string",
+          "maxLength": 256
+         }
+        },
+        "required": [
+         "old",
+         "new"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/admin/tokens": {
+   "get": {
+    "operationId": "tokens",
+    "summary": "Service tokens, without their secrets",
+    "parameters": [],
+    "description": "Roles: administrator.",
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "post": {
+    "operationId": "add_token",
+    "summary": "Make a service token. It is shown once",
+    "parameters": [],
+    "description": "Roles: administrator.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "label": {
+          "type": "string",
+          "maxLength": 80
+         },
+         "days": {
+          "type": "integer",
+          "maximum": 365
+         }
+        },
+        "required": [
+         "label"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/admin/tokens/{tid}": {
+   "delete": {
+    "operationId": "revoke_token",
+    "summary": "Revoke a service token",
+    "parameters": [
+     {
+      "name": "tid",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "description": "Roles: administrator.",
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/admin/cases": {
+   "get": {
+    "operationId": "all_cases",
+    "summary": "Every case by opaque id: size and expiry, no content",
+    "parameters": [],
+    "description": "Roles: administrator.",
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/admin/metrics": {
+   "get": {
+    "operationId": "metrics",
+    "summary": "Queue and timing numbers",
+    "parameters": [],
+    "description": "Roles: administrator.",
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/openapi.json": {
+   "get": {
+    "operationId": "openapi",
+    "summary": "This description",
+    "parameters": [],
+    "responses": {
+     "2XX": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "components": {
+  "securitySchemes": {
+   "token": {
+    "type": "http",
+    "scheme": "bearer"
+   },
+   "session": {
+    "type": "apiKey",
+    "in": "cookie",
+    "name": "__Host-docanon"
+   }
+  },
+  "schemas": {
+   "Error": {
+    "type": "object",
+    "properties": {
+     "error": {
+      "type": "object",
+      "properties": {
+       "code": {
+        "type": "string",
+        "enum": [
+         "bad_configuration",
+         "bad_token",
+         "busy",
+         "cancelled",
+         "conflict",
+         "digest_mismatch",
+         "expired",
+         "external_failed",
+         "idempotency_conflict",
+         "in_progress",
+         "internal_error",
+         "invalid_request",
+         "limit_exceeded",
+         "local_only",
+         "model_error",
+         "model_required",
+         "model_truncated",
+         "model_unavailable",
+         "not_approved",
+         "not_authorized",
+         "not_found",
+         "not_processed",
+         "parser_unavailable",
+         "question_not_clean",
+         "release_blocked",
+         "sign_in_failed",
+         "sign_in_required",
+         "stale_build",
+         "too_many_requests",
+         "unreadable_document",
+         "unsupported_format",
+         "unsupported_question",
+         "vault_error",
+         "vault_locked",
+         "wrong_key_or_tampered"
+        ]
+       },
+       "message": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+}
