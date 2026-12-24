@@ -150,7 +150,8 @@ class Handoffs:
 
     def _current(self, r: dict) -> tuple[bytes, dict]:
         c = self.engine.store.get("case", r["case"])
-        if c is None:
+        # The person who offered it must still be allowed to.
+        if c is None or r["by"] != c["owner"] and "release" not in c["grants"].get(r["by"], []):
             raise NotFound()
         data, man = self.engine.artifact(r["case"], r["document"], actor=Actor(c["owner"], frozenset({"operator"})), leaving=True)
         if man["artifact_id"] != r["release"]:

@@ -15,6 +15,7 @@ never from the UI or an API call.
 
 from __future__ import annotations
 
+import re
 import ipaddress
 import socket
 from dataclasses import dataclass
@@ -24,7 +25,7 @@ from urllib.parse import urlsplit
 import requests
 from requests.adapters import HTTPAdapter
 
-from ..core.errors import EgressDenied
+from ..core.errors import EgressDenied, ModelError
 
 _LOOPBACK_NAMES = {"localhost", "localhost.localdomain"}
 
@@ -117,3 +118,27 @@ class LocalHTTP:
             r.close()
             raise EgressDenied("the server answered with a redirect, which is never followed")
         return r
+
+
+_CLOUD_NAME = re.compile(r"(?:^|[:\-])cloud$", re.I)
+
+
+def refuse_forwarding(http: LocalHTTP, model: str, headers: Optional[dict] = None, *, ollama: bool = True) -> None:
+    """A local address is not enough: Ollama can pass a "cloud" model's prompts
+    on to an outside server. Ask what the model is before any text is sent.
+    No clear answer means no text. Only a server used in the OpenAI style may
+    not know the question, because it need not be Ollama."""
+    if _CLOUD_NAME.search(model or ""):
+        raise EgressDenied("this is a cloud model: the local server would send the text to an outside company")
+    r = http.request("POST", "/api/show", json={"model": model}, headers=headers, timeout=(10, 30))
+    if not ollama and r.status_code in (404, 405):
+        return
+    try:
+        info = r.json() if r.status_code == 200 else None
+    except ValueError:
+        info = None
+    if not isinstance(info, dict):
+        raise ModelError("the model is not installed on that server" if r.status_code == 404 else
+                         "the local model server did not say where this model runs", code="model_unavailable")
+    if (info.get("remote_host") or info.get("remote_model")):
+        raise EgressDenied("this model runs on an outside server: the local server would send the text there")

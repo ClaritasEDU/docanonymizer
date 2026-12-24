@@ -62,8 +62,9 @@ class Jobs:
                     raise Cancelled()
             status = "error"
             try:
-                j["result"] = fn(progress)
-                status = "done"
+                out = fn(progress)
+                if j["status"] != "cancelled":
+                    j["result"], status = out, "done"
             except Cancelled:
                 status = "cancelled"
             except DocAnonError as exc:
@@ -96,6 +97,16 @@ class Jobs:
                     j["end"] = time.monotonic()
                     self.done["cancelled"] += 1
                 j["status"] = "cancelled"
+
+    def drop(self, case: str) -> None:
+        """Results of a deleted case go with it."""
+        with self._lock:
+            for k in [k for k, j in self._jobs.items() if j["info"].get("case") == case]:
+                j = self._jobs[k]
+                if j["end"]:
+                    del self._jobs[k]
+                else:
+                    j["status"] = "cancelled"
 
     def metrics(self) -> dict:
         with self._lock:

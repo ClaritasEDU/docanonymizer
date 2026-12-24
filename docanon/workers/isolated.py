@@ -15,6 +15,7 @@ import dataclasses
 import json
 import os
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -35,7 +36,11 @@ _BY_CODE = {c.code: c for c in vars(E).values() if isinstance(c, type) and issub
 
 
 def raise_code(code: str, message: str):
-    raise _BY_CODE.get(code, E.UnreadableDocument)(message, code=code)
+    """The parser may have been taken over by a file. Only codes we know pass."""
+    if code not in _BY_CODE and code not in ("converter_unavailable", "ocr_failed", "ocr_unavailable", "parser_unavailable"):
+        raise E.UnreadableDocument()
+    msg = re.sub(r"[^\w .,;:'()/%-]", " ", str(message))[:200]
+    raise _BY_CODE.get(code, E.UnreadableDocument)(msg, code=code)
 
 
 class IsolatedReader:

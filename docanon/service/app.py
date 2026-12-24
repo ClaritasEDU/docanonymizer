@@ -14,7 +14,7 @@ import os
 import re
 import secrets
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -167,6 +167,12 @@ def create_app(s: Settings, engine: Optional[Anonymizer] = None, *, sweep_every:
                 return _no("forbidden", "cross-site request refused", 403)
             if g.session and not secrets.compare_digest(request.headers.get("X-CSRF", ""), g.session.csrf):
                 return _no("csrf", "reload the page and try again", 403)
+        # Say no from the headers, before a byte of a large body is parsed.
+        if request.path == "/v1/session":
+            if (request.content_length or 0) > 16 << 10:
+                return _no("limit_exceeded", "the request is too large", 413)
+        elif g.actor is None and request.method not in ("GET", "HEAD"):
+            return _no("sign_in_required", "sign in first", 401)
         return None
 
     @app.after_request

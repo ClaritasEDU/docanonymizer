@@ -1,0 +1,6 @@
+# K3s / Kubernetes. Read docs/DEPLOY.md first, then copy overlays/example. Nothing here touches any
+# other namespace.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: docanon
+resources: [namespace.yaml, network.yaml, storage.yaml, service.yaml, parser.yaml, model.yaml, ingress.yaml]

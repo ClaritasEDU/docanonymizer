@@ -96,6 +96,8 @@ class Api:
                     if raw:
                         args = (self._bytes(),)
                     elif body is not None:
+                        if (request.content_length or 0) > (24 << 20 if "restorations" in path else 4 << 20):
+                            raise E.LimitExceeded("the request is too large")
                         args = (check(body, request.get_json(force=True, silent=True)),)
                     else:
                         args = ()
@@ -146,12 +148,19 @@ class Api:
             r = go()
             data, code = r if isinstance(r, tuple) else (r, 200)
             import datetime as dt
-            store.put("idempotency", rid, {"request": h.hexdigest(), "answer": data, "status": code,
+            store.put("idempotency", rid, {"request": h.hexdigest(), "answer": data, "status": code, "path": request.path,
                                            "expires_at": iso(now() + dt.timedelta(hours=24))}, a.id)
             return data, code
         finally:
             with self._idem:
                 self._live.discard(rid)
+
+    def _forget(self, cid: str, docs: list[str]) -> None:
+        self.jobs.drop(cid)
+        for i in self.engine.store.ids("idempotency"):
+            r = self.engine.store.get("idempotency", i)
+            if r and any(x in json.dumps(r["answer"]) or x in r.get("path", "") for x in (cid, *docs)):
+                self.engine.store.delete("idempotency", i)
 
     def sweep(self) -> None:
         """On a timer: expired cases, handoffs and idempotency records."""
@@ -178,6 +187,14 @@ class Api:
         e, route = self.engine, self.route
         s, opt = lambda n: (str, True, n), lambda t, n=0: (t, False, n)
         case_of = lambda a, did: e.find_document(did, actor=a)
+
+        def still_allowed(a, jid):
+            """A result ends with the right to it: the case was deleted, or
+            the person was taken off it, after the job ran."""
+            j = self.jobs.get(jid, a.id)
+            if j["result"] and j["info"].get("case"):
+                e._case(j["info"]["case"], a, "restore" if j["kind"] == "restore" else "read")
+            return j
 
         @route("GET", "/info", "Version, formats, profiles and what this installation offers")
         def _info(a):
@@ -207,7 +224,9 @@ class Api:
 
         @route("DELETE", "/cases/{cid}", "Delete the case, its files and its mapping. Restoring is impossible afterwards")
         def _delete_case(a, cid):
+            docs = list(e.case(cid, actor=a)["documents"]) if a.may("read") else []
             e.delete_case(cid, actor=a)
+            self._forget(cid, [d["id"] for d in docs])
             return {"deleted": True, "note": "Removed here. Backups and disk remnants follow their own rules."}
 
         @route("POST", "/cases/{cid}/documents", "Add a file (request body) and start reading it", raw=True, idempotent=True, roles="operator, reviewer")
@@ -281,7 +300,7 @@ class Api:
 
         @route("GET", "/releases/{rid}/artifact", "The approved bytes, exactly", out="application/octet-stream")
         def _artifact(a, rid):
-            data, man = e.artifact(*e.find_release(rid, actor=a), actor=a)
+            data, man = e.artifact(*e.find_release(rid, actor=a), actor=a, leaving="service" in a.roles)
             return download(data, man["filename"], man["mime"], {"X-Content-Digest": man["digest"]})
 
         @route("GET", "/releases/{rid}/prompt", "Text to paste beside the file in an AI chat. No personal data")
@@ -315,14 +334,14 @@ class Api:
 
         @route("GET", "/jobs/{jid}", "Progress and result")
         def _job_state(a, jid):
-            j = self.jobs.get(jid, a.id)
+            j = still_allowed(a, jid)
             if isinstance(j["result"], dict) and "_file" in j["result"]:
                 j["result"] = {k: v for k, v in j["result"].items() if k != "_file"}
             return j
 
         @route("GET", "/jobs/{jid}/output", "The restored file. Personal data. Handed out once", out="application/octet-stream")
         def _job_output(a, jid):
-            j = self.jobs.get(jid, a.id)
+            j = still_allowed(a, jid)
             f = (j["result"] or {}).pop("_file", None) if j["status"] == "done" else None
             if f is None:
                 raise E.NotFound()

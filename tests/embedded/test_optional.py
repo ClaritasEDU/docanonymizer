@@ -1,6 +1,5 @@
 """The example host, the CLI, backups and the optional directory lookup."""
 
-import base64
 import json
 import os
 import subprocess

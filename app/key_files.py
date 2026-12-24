@@ -44,7 +44,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import re
 import secrets
 from pathlib import Path
 from typing import Optional

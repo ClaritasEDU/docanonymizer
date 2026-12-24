@@ -52,3 +52,6 @@ extend-exclude = ["app/restorer.py"]
 
 [tool.ruff.lint]
 select = ["E9", "F", "S102", "S307", "S501", "S602", "S605"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/test_community*" = ["F811"]      # shared fixtures are imported by name

@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import logging
+import re
 import secrets
 import tempfile
 import threading
@@ -26,10 +27,10 @@ from .detect import _COMMON, Finding, Model, NameModel, detect
 from .errors import Cancelled, Conflict, DocAnonError, ModelError, NotAuthorized, NotFound, ReleaseBlocked
 from .ir import NEEDS_DECISION, Document, edited
 from .policy import KEEP, PROFILES, REMOVE, YEAR, Policy, coarsen_year
-from .release import SCHEMA, Signer, digest, iso, now, parse
+from .release import SCHEMA, Signer, digest, iso, now, parse, verify_release
 from .restore import Report, restore_document, restore_text
 from .tokens import TYPES, make, new_hex
-from .verify import READY, Issue, issue, state_of, verify
+from .verify import READY, issue, state_of, verify
 
 log = logging.getLogger("docanon.engine")          # opaque ids, counts and codes only
 
@@ -177,19 +178,33 @@ class Engine:
     def expire(self) -> int:
         """Delete every case past its date. Run at start and on a timer."""
         n = 0
-        for cid in self.store.ids("case"):
-            c = self.store.get("case", cid)
-            if c and parse(c["expires_at"]) <= now():
-                with self._lock(cid):
-                    self._purge(c)
-                n += 1
+        for cid, c in self._all_cases():
+            try:
+                if parse(c["expires_at"]) <= now():
+                    with self._lock(cid):
+                        self._purge(c)
+                    n += 1
+            except Exception as exc:
+                log.error("case=%s could not be expired: %s", cid[:9], type(exc).__name__)
         return n
+
+    def _all_cases(self):
+        """Every readable case. One damaged record never stops the others."""
+        for cid in self.store.ids("case"):
+            try:
+                c = self.store.get("case", cid)
+                if c and isinstance(c["docs"], dict) and all(isinstance(d, dict) for d in c["docs"].values()):
+                    yield cid, c
+                elif c:
+                    log.error("case=%s is damaged and was skipped", cid[:9])
+            except (DocAnonError, KeyError, TypeError, AttributeError) as exc:
+                log.error("case=%s cannot be opened and was skipped: %s", cid[:9], type(exc).__name__)
 
     def recover(self) -> int:
         """At start: a job that was running when the process died is failed, not
         left half-done. The upload is gone, so the file has to be added again."""
         n = 0
-        for cid in self.store.ids("case"):
+        for cid, _ in self._all_cases():
             with self._lock(cid):
                 c = self.store.get("case", cid)
                 stuck = [d for d in c["docs"].values() if d["status"] in ("queued", "processing")]
@@ -288,6 +303,10 @@ class Engine:
                 self._cancel.discard((cid, did))
                 raise Cancelled()
             from ..formats.write import TARGETS, default_target
+            late = [tuple(t) for t in c["terms"] if tuple(t) not in terms]       # masked while this file was being read
+            if late:
+                from .detect import merge, term_findings
+                found = merge(ir, found + term_findings(ir, late))
             self._put("ir", c, did, ir.to_dict())
             self._put("found", c, did, [f.__dict__ for f in found])
             tg = default_target(ir)
@@ -638,6 +657,10 @@ class Engine:
             raise ReleaseBlocked("the stored file does not match its approval", code="digest_mismatch")
         if parse(man["expires_at"]) <= now():
             raise ReleaseBlocked("this release has expired - approve it again", code="expired")
+        try:
+            verify_release(man, data, self.public_key())
+        except DocAnonError as exc:
+            raise ReleaseBlocked("the approval on this file is not from this installation", code=exc.code) from None
         if leaving and man["policy"]["local_only"]:
             raise ReleaseBlocked("this profile keeps every file on the appliance", code="local_only")
         return data, man
@@ -675,8 +698,7 @@ class Engine:
                 "notice": "Shows what was checked. It is not a statement that the files are anonymous or meet a law."}
 
     def find_release(self, rid: str, *, actor: Actor = LOCAL) -> tuple[str, str]:
-        for cid in self.store.ids("case"):
-            c = self.store.get("case", cid)
+        for cid, c in self._all_cases():
             for did, d in c["docs"].items():
                 if d.get("release") == rid:
                     require(actor, "release", c)
@@ -684,9 +706,8 @@ class Engine:
         raise NotFound()
 
     def find_document(self, did: str, *, actor: Actor = LOCAL) -> str:
-        for cid in self.store.ids("case"):
-            c = self.store.get("case", cid)
-            if c and did in c["docs"]:
+        for cid, c in self._all_cases():
+            if did in c["docs"]:
                 require(actor, "read", c)
                 return cid
         raise NotFound()
@@ -694,9 +715,9 @@ class Engine:
     def list_meta(self, *, actor: Actor) -> list[dict]:
         """For an administrator: what exists and when it goes, no content."""
         require(actor, "list_meta")
-        cs = [self.store.get("case", cid) for cid in self.store.ids("case")]
+        cs = [c for _, c in self._all_cases()]
         return [{"id": c["id"], "profile": c["profile"], "documents": len(c["docs"]), "created_at": c["created_at"],
-                 "expires_at": c["expires_at"]} for c in cs if c]
+                 "expires_at": c["expires_at"]} for c in cs]
 
     def check_outgoing(self, cid: str, text: str, *, actor: Actor = LOCAL) -> list[dict]:
         """Text a person typed to go along with an approved file: does it hold
@@ -787,49 +808,89 @@ class Engine:
         from ..security.vault import export_sealed
         with self._lock(cid):
             c = self._case(cid, actor, "export")
-            recs = {did: {k: self.store.get(k, did) for k in ("ir", "found", "lineage", "artifact")} for did in c["docs"]}
+            recs = {did: {k: self.store.get(k, did) for k in ("ir", "found", "lineage")} for did in c["docs"]}
             self._save(c, actor, "exported")
         return export_sealed({"schema": 1, "case": c, "records": recs}, passphrase, "case")
 
     def import_case(self, raw: bytes, passphrase: str, *, actor: Actor = LOCAL) -> str:
-        """Always under a new id and the importer's ownership."""
+        """Always under a new id and the importer's ownership. The passphrase
+        proves who may open a bundle, not that its content is honest: approvals
+        and "I checked this" marks do not travel, so every file is checked and
+        approved again here before it can be released."""
         from ..security.vault import import_sealed
         require(actor, "create")
         b = import_sealed(raw, passphrase, "case")
         if not isinstance(b, dict) or b.get("schema") != 1 or not isinstance(b.get("case"), dict) or not isinstance(b.get("records"), dict):
             raise DocAnonError("this case bundle is not in a format this version accepts", code="incompatible_schema")
-        c = b["case"]
+        cid = None
         try:
-            if c["profile"] not in self.profiles or set(b["records"]) != set(c["docs"]):
-                raise KeyError
-            for h, t in c["tokens"].items():
-                if len(h) != 32 or t["type"] not in TYPES or not isinstance(t["display"], str):
-                    raise KeyError
-            parse(c["expires_at"])
-            old = c["id"]
-        except (KeyError, TypeError, AttributeError, ValueError):
+            c, recs, old = _clean_case(b, self.profiles, actor), b["records"], str(b["case"]["id"])[:40]
+            remap = {d: _new("d") for d in b["case"]["docs"]}
+            irs = {remap[d]: Document.from_dict(r["ir"]) for d, r in recs.items() if r.get("ir")}
+            fnd = {remap[d]: [Finding(**f) for f in r["found"]] for d, r in recs.items() if r.get("ir")}
+            for nd, fs in fnd.items():
+                for f in fs:
+                    if f.type not in TYPES or not 0 <= f.start <= f.end <= len(irs[nd].block(f.loc).text):
+                        raise ValueError
+            ms_old = {idn._mid(d, f): idn._mid(remap[d], f) for d in recs for f in fnd.get(remap[d], []) if f.type == "PERSON"}
+            for d, e in list(c["docs"].items()):
+                ready = remap[d] in irs
+                e.update(status="review" if ready else "error", error=None if ready else "not_included")
+            c["docs"] = {remap[k]: v for k, v in c["docs"].items()}
+            c["people"] = {ms_old.get(k, k): v for k, v in c["people"].items()}
+            c["registry"] = {ms_old.get(k, k): v for k, v in c["registry"].items()}
+            for x in c["decisions"]:
+                x["mentions"] = [ms_old.get(i, i) for i in x["mentions"]]
+                x["target"], x["item"] = ms_old.get(x.get("target"), x.get("target")), None
+            for x in c["dispositions"]:
+                x["doc"] = remap.get(x.get("doc"), x.get("doc"))
+            c["id"] = cid = _new("c")
+            for d, r in recs.items():
+                for k in ("ir", "found", "lineage") if r.get("ir") else ():
+                    if r.get(k) is not None:
+                        self._put(k, c, remap[d], r[k])
+            self._save(c, actor, "imported", previous=old)
+            self.review(cid, actor=actor)                     # everything a person will open has to open now
+            self.receipt(cid, actor=actor)
+            for nd in irs:
+                self._plan(self.store.get("case", cid), nd)
+        except Exception as exc:
+            if cid:
+                self._purge({"id": cid, "docs": dict.fromkeys(c["docs"], {})})
+            log.warning("case import refused: %s", type(exc).__name__)
             raise DocAnonError("this case bundle is damaged", code="incompatible_schema") from None
-        c.update(id=_new("c"), owner=actor.id, grants={})
-        remap = {d: _new("d") for d in c["docs"]}
-        ms_old = {}
-        for d, nd in remap.items():
-            for k, rec in b["records"][d].items():
-                if k in ("ir", "found", "lineage", "artifact") and rec is not None:
-                    self._put(k, c, nd, rec)
-            if b["records"][d].get("ir") and b["records"][d].get("found") is not None:
-                ir, fs = Document.from_dict(b["records"][d]["ir"]), [Finding(**f) for f in b["records"][d]["found"]]
-                ms_old.update({idn._mid(d, f): idn._mid(nd, f) for f in fs if f.type == "PERSON"})
-        c["docs"] = {remap[k]: v for k, v in c["docs"].items()}
-        c["people"] = {ms_old.get(k, k): v for k, v in c["people"].items()}
-        c["registry"] = {ms_old.get(k, k): v for k, v in c.get("registry", {}).items()}
-        for x in c["decisions"]:
-            x["mentions"] = [ms_old.get(i, i) for i in x["mentions"]]
-            x["target"] = ms_old.get(x.get("target"), x.get("target"))
-            x["item"] = None if x.get("item") else None
-        for x in c["dispositions"]:
-            x["doc"] = remap.get(x.get("doc"), x.get("doc"))
-        self._save(c, actor, "imported", previous=old)
-        return c["id"]
+        return cid
+
+
+def _clean_case(b: dict, profiles, actor: Actor) -> dict:
+    """The parts of an imported case we use, each with the type it must have."""
+    c = b["case"]
+
+    def want(ok) -> None:
+        if not ok:
+            raise ValueError
+    want(c["profile"] in profiles and isinstance(c["docs"], dict) and set(b["records"]) == set(c["docs"]) and len(c["docs"]) <= 1000)
+    for k in ("values", "people", "tokens"):
+        want(isinstance(c[k], dict))
+    for k in ("terms", "dispositions", "decisions", "audit"):
+        want(isinstance(c[k], list))
+    for h, t in c["tokens"].items():
+        want(re.fullmatch(r"[0-9A-F]{32}", h) and t["type"] in TYPES and isinstance(t["display"], str))
+    want(all(isinstance(v, str) for v in c["people"].values()) and isinstance(c.get("registry", {}), dict))
+    want(all(isinstance(t, list) and len(t) == 2 and t[0] in TYPES and isinstance(t[1], str) for t in c["terms"]))
+    want(all(isinstance(x, dict) and isinstance(x["mentions"], list) for x in c["decisions"]))
+    want(all(isinstance(x, dict) and x["type"] in TYPES and isinstance(x["norm"], str) for x in c["dispositions"]))
+    want(all(isinstance(x, dict) and isinstance(x["at"], str) and isinstance(x["by"], str) and isinstance(x["event"], str) for x in c["audit"]))
+    docs = {}
+    for d, x in c["docs"].items():
+        want(isinstance(x, dict) and isinstance(b["records"][d], dict))
+        want(all(isinstance(x[k], str) and len(x[k]) <= 300 for k in ("label", "original_name", "source_type", "source_digest")))
+        want(all(isinstance(t, str) for t in [x.get("target") or "", *(x.get("targets") or [])]))
+        docs[d] = {**{k: x[k] for k in ("label", "original_name", "source_type", "source_digest")}, "state": None, "progress": None,
+                   "target": x.get("target"), "targets": x.get("targets") or []}
+    return {"owner": actor.id, "grants": {}, "profile": c["profile"], "label": str(c["label"])[:80], "created_at": iso(parse(c["created_at"])),
+            "expires_at": iso(parse(c["expires_at"])), "docs": docs, "rev": int(c["rev"]) + 1, "registry": dict(c.get("registry", {})),
+            **{k: c[k] for k in ("values", "people", "tokens", "terms", "dispositions", "decisions", "audit")}}
 
 
 def _display(texts: list[str]) -> str:

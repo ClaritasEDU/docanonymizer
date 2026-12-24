@@ -13,7 +13,7 @@ from typing import Iterator, Optional
 import requests
 
 from .core.errors import EgressDenied, ModelError
-from .security.netguard import LocalHTTP
+from .security.netguard import LocalHTTP, refuse_forwarding
 
 
 class _Client:
@@ -26,6 +26,7 @@ class _Client:
     def _lines(self, path: str, body: dict) -> Iterator[str]:
         h = {"Authorization": f"Bearer {self._key}"} if self._key else {}
         try:
+            refuse_forwarding(self._http, self.name, h, ollama=isinstance(self, OllamaModel))
             r = self._http.request("POST", path, json=body, headers=h, stream=True, timeout=(10, self._stall))
             if r.status_code != 200:
                 # A model server can echo the prompt in its error. Say only the status.

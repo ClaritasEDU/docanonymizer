@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import zipfile
 from pathlib import Path
 
@@ -70,7 +69,7 @@ def test_scrub_xlsx_replaces_and_clears_metadata(tmp_path):
 
     rmap = {"Jane Smith": "[PERSON_3A4F]", "jane@x.org": "[EMAIL_3A4F]"}
     out = tmp_path / "donors_anon.xlsx"
-    result = scrub_xlsx(src, rmap, out)
+    scrub_xlsx(src, rmap, out)
 
     # Cells replaced
     wb = load_workbook(str(out))
@@ -126,7 +125,6 @@ def test_scrub_docx_replaces_and_strips_metadata(tmp_path):
 
 def test_scrub_docx_strips_tracked_changes(tmp_path):
     """A DOCX with a manually injected <w:ins>/<w:del> region should be scrubbed clean."""
-    import shutil
     from app.scrubber import scrub_docx
 
     src = tmp_path / "memo.docx"

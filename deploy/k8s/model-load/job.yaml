@@ -1,0 +1,31 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: model-load }
+spec:
+  podSelector: { matchLabels: { app: docanon-model-load } }
+  policyTypes: [Egress]
+  egress: [{ ports: [{ port: 443 }, { port: 53, protocol: UDP }, { port: 53, protocol: TCP }] }]
+---
+apiVersion: batch/v1
+kind: Job
+metadata: { name: model-load }
+spec:
+  backoffLimit: 2
+  template:
+    metadata: { labels: { app: docanon-model-load } }
+    spec:
+      restartPolicy: Never
+      serviceAccountName: docanon
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: load
+          image: ollama/ollama@sha256:d77166071334b4e4f1047054cbf9492e444b2d34dcd4b4dea571ef3aeeed896d
+          command: [sh, -c, "ollama serve & sleep 5; ollama pull $MODEL && ollama list"]
+          env: [{ name: MODEL, value: llama3.2 }, { name: HOME, value: /tmp }, { name: OLLAMA_MODELS, value: /models }]
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          resources: { requests: { cpu: 500m, memory: 512Mi }, limits: { cpu: "2", memory: 2Gi } }
+          volumeMounts: [{ name: models, mountPath: /models }, { name: tmp, mountPath: /tmp }]
+      volumes:
+        - { name: models, persistentVolumeClaim: { claimName: docanon-models } }
+        - { name: tmp, emptyDir: { sizeLimit: 1Gi } }

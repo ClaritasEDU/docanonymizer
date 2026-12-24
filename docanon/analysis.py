@@ -31,7 +31,8 @@ def number(t: str) -> Optional[Decimal]:
         d = Decimal(s)
     except InvalidOperation:
         return None
-    return (-d if neg else d) if d.is_finite() else None
+    # "1e400000000" is a number too, and writing it out would fill the memory.
+    return (-d if neg else d) if d.is_finite() and abs(d.adjusted()) <= 30 and len(s) <= 60 else None
 
 
 def catalog(docs: list[tuple[str, Document]]) -> list[dict]:
@@ -40,11 +41,26 @@ def catalog(docs: list[tuple[str, Document]]) -> list[dict]:
     for label, doc in docs:
         for v in tables(doc):
             if v.header_row < 0:
-                continue
+                h = _plain_header(v)
+                if h is None:
+                    continue
+                v.header_row = h
             heads = {c: b.text.strip() for c, b in v.rows[v.header_row].items() if b.text.strip()}
             out.append({"id": len(out), "document": label, "sheet": v.section.title or v.section.id, "columns": list(heads.values()),
                         "_heads": heads, "_view": v})
     return out
+
+
+def _plain_header(v) -> Optional[int]:
+    """"Item, Score" above "Lamp, 3": words over at least one column of numbers."""
+    rs = sorted(r for r in v.rows if any(b.text.strip() for b in v.rows[r].values()))
+    if len(rs) < 2:
+        return None
+    top = {c: b.text.strip() for c, b in v.rows[rs[0]].items() if b.text.strip()}
+    if len(top) < 2 or any(number(t) is not None for t in top.values()) or len({nz.squash(t) for t in top.values()}) < len(top):
+        return None
+    below = {c: [v.rows[r][c].text for r in rs[1:] if c in v.rows[r] and v.rows[r][c].text.strip()] for c in top}
+    return rs[0] if any(x and sum(number(t) is not None for t in x) * 2 >= len(x) for x in below.values()) else None
 
 
 def _bad(why: str):

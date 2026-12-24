@@ -8,7 +8,7 @@ import pytest
 
 from benchmarks.corpus import corpus
 from docanon.core import normalize as nz
-from tests.core_helpers import engine, release
+from tests.core_helpers import engine
 
 CORPUS = {n: (n, d, m, k) for n, d, m, k in corpus()}
 

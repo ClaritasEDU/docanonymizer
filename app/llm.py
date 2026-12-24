@@ -27,6 +27,9 @@ from typing import Optional
 
 import requests
 
+from docanon.core.errors import ModelError
+from docanon.security.netguard import refuse_forwarding
+
 from docanon.core.errors import DocAnonError
 
 from . import endpoints as endpoints_mod
@@ -84,8 +87,12 @@ def _post_stream(ep: dict, path: str, body: dict, stall: int) -> requests.Respon
     # Local or enrolled LAN server only, address checked and pinned on every
     # call, no redirects, no proxies. Raises EgressDenied before connecting.
     try:
-        resp = endpoints_mod.client(ep).request("POST", path, json=body, stream=True,
+        http = endpoints_mod.client(ep)
+        refuse_forwarding(http, body.get("model") or "", ollama=path == "/api/generate")
+        resp = http.request("POST", path, json=body, stream=True,
                                                 timeout=(_CONNECT_TIMEOUT, stall))
+    except ModelError as exc:
+        raise LLMError(str(exc)) from None
     except requests.RequestException as exc:
         raise LLMError(f"request failed: {type(exc).__name__}") from exc
     return resp

@@ -51,6 +51,7 @@ class Session:
     csrf: str
     started: float
     seen: float
+    mark: str = ""                       # changes with the password, also when the CLI resets it
 
 
 class RateLimit:
@@ -81,6 +82,8 @@ class Accounts:
         self._sessions: dict[str, Session] = {}
         self._lock = threading.RLock()
         self._tries = RateLimit(8, 300)
+        # Higher: behind some load balancers a whole office has one address.
+        self._peers = RateLimit(60, 300)
         self._decoy = secrets.token_bytes(16)
 
     # ---- users
@@ -143,18 +146,17 @@ class Accounts:
         name = str(name or "").strip().lower()[:64]
         # Per account and per address: a guesser cannot lock everyone out by
         # name alone from one address, nor try many names quickly.
-        for k in (f"n|{name}|{peer}", f"p|{peer}"):
-            self._tries.hit(k)
+        self._peers.hit(peer)
+        self._tries.hit(f"n|{name}|{peer}")
         u = self.store.get("user", self._id(name))
         salt = base64.b64decode(u["salt"]) if u else self._decoy
         good = hmac.compare_digest(_hash(str(password or "")[:256], salt), base64.b64decode(u["hash"]) if u else b"\0" * 32)
         if not good or not u or u["disabled"]:
             log.warning("sign-in failed")
             raise SignInFailed()
-        for k in (f"n|{name}|{peer}", f"p|{peer}"):
-            self._tries.clear(k)
+        self._tries.clear(f"n|{name}|{peer}")
         t = time.monotonic()
-        sid, s = secrets.token_urlsafe(32), Session(name, secrets.token_urlsafe(32), t, t)
+        sid, s = secrets.token_urlsafe(32), Session(name, secrets.token_urlsafe(32), t, t, u["hash"])
         with self._lock:
             self._sessions[sid] = s
         log.info("signed in")
@@ -170,7 +172,7 @@ class Accounts:
                 del self._sessions[sid]
                 return None
             u = self.store.get("user", self._id(s.user))
-            if u is None or u["disabled"]:
+            if u is None or u["disabled"] or u["hash"] != s.mark:
                 del self._sessions[sid]
                 return None
             s.seen = t

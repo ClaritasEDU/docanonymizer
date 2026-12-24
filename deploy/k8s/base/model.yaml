@@ -21,9 +21,11 @@ spec:
         - name: model
           image: ollama/ollama@sha256:d77166071334b4e4f1047054cbf9492e444b2d34dcd4b4dea571ef3aeeed896d
           env:
-            - { name: HOME, value: /models }
+            - { name: HOME, value: /tmp }
+            - { name: OLLAMA_MODELS, value: /models }
             - { name: OLLAMA_NOPRUNE, value: "1" }
             - { name: OLLAMA_NOHISTORY, value: "1" }
+            - { name: OLLAMA_NO_CLOUD, value: "1" }
             - { name: OLLAMA_KEEP_ALIVE, value: 5m }
             - { name: OLLAMA_NUM_PARALLEL, value: "1" }
             - { name: OLLAMA_MAX_LOADED_MODELS, value: "1" }
@@ -32,7 +34,7 @@ spec:
           resources: { requests: { cpu: "1", memory: 8Gi }, limits: { cpu: "8", memory: 48Gi, nvidia.com/gpu: 1 } }
           readinessProbe: { httpGet: { path: /api/tags, port: 11434 }, periodSeconds: 10 }
           volumeMounts:
-            - { name: models, mountPath: /models }
+            - { name: models, mountPath: /models, readOnly: true }
             - { name: tmp, mountPath: /tmp }
       volumes:
         - { name: models, persistentVolumeClaim: { claimName: docanon-models } }

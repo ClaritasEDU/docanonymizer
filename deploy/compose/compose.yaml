@@ -88,12 +88,13 @@ services:
   # container cannot download anything.
   model:
     image: ${OLLAMA_IMAGE:-ollama/ollama@sha256:d77166071334b4e4f1047054cbf9492e444b2d34dcd4b4dea571ef3aeeed896d}
+    user: "10001:10001"
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
-    environment: { OLLAMA_NOPRUNE: "1", OLLAMA_NOHISTORY: "1", OLLAMA_KEEP_ALIVE: "5m", OLLAMA_NUM_PARALLEL: "1", OLLAMA_MAX_LOADED_MODELS: "1", HOME: /models }
-    volumes: ["models:/models"]
+    environment: { OLLAMA_NOPRUNE: "1", OLLAMA_NOHISTORY: "1", OLLAMA_NO_CLOUD: "1", OLLAMA_KEEP_ALIVE: "5m", OLLAMA_NUM_PARALLEL: "1", OLLAMA_MAX_LOADED_MODELS: "1", OLLAMA_MODELS: /models, HOME: /tmp }
+    volumes: ["models:/models:ro"]      # read-only: no prompt can be cached between restarts
     tmpfs: [/tmp]
     networks: [inside]
     mem_limit: ${DOCANON_MODEL_MEMORY:-48g}

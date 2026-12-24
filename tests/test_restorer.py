@@ -446,7 +446,6 @@ def _formula_parses(formula: str) -> bool:
 def _anon_and_restore_titles(tmp_path, titles, rmap_values):
     """Build a workbook with `titles`, a Summary sheet referencing each, run
     anonymize -> restore through the real key file. Returns both workbooks."""
-    import json as _json
     from openpyxl import Workbook, load_workbook
     from app.key_files import load_key_file, save_key_file
     from app.mapper import EntityRegistry

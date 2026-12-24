@@ -300,7 +300,6 @@ def test_anonymize_view_text_xlsx_reextracts_cells():
     from app import detector
 
     # Build an xlsx upload in memory.
-    import openpyxl
     from openpyxl import Workbook
     wb = Workbook()
     ws = wb.active

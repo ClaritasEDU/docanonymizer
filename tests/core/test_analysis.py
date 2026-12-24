@@ -80,3 +80,10 @@ def test_only_approved_content_is_analysed():
     e, cid = case(Script("junk"), A)
     with pytest.raises(ModelError):
         e.ask(cid, "Who?")
+
+
+def test_a_plain_table_has_a_header_too():
+    e = engine()
+    cid = e.create_case()
+    release(e, cid, e.run(cid, b"Item,Score\nLamp,3\nTable,5\n", "n.csv"))
+    assert e.calculate(cid, {"op": "sum", "column": "Score"})["results"][0]["value"] == "8"

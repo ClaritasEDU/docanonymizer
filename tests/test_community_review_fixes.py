@@ -21,7 +21,7 @@ import socket
 import pytest
 
 import tests.test_community_flow_fixes as flow
-from tests.test_community import API_KEY, DECISION, _client, _detect
+from tests.test_community import API_KEY, DECISION, _client
 from tests.test_community_core_fixes import _grid, _person, _session
 from tests.test_community_flow_fixes import ATTACH, _decided, ifg  # noqa: F401 (fixture)
 

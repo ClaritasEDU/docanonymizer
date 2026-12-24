@@ -11,7 +11,6 @@ from __future__ import annotations
 import csv
 import io
 import json
-import os
 import re
 import threading
 import time
@@ -322,7 +321,7 @@ def test_csv_roster_end_to_end(fg):
 
 def test_xlsx_roster_end_to_end(fg):
     from openpyxl import Workbook, load_workbook
-    from app.config import KEYS_DIR, OUTPUT_DIR, RESTORED_DIR
+    from app.config import OUTPUT_DIR, RESTORED_DIR
     wb = Workbook()
     ws = wb.active
     ws.title = "Roster"
@@ -383,7 +382,7 @@ def test_commit_that_finds_new_items_returns_to_review(fg):
 
 
 def test_family_graph_down_blocks_until_the_operator_chooses(fg):
-    from app.config import OUTPUT_DIR, RESTORED_DIR
+    from app.config import OUTPUT_DIR
     c = _client()
     _connect(c, fg.url)
     fg.close()                                   # Family Graph goes away
@@ -411,7 +410,7 @@ def test_scope_error_is_explained(fg):
 
 
 def test_keeping_names_as_original_skips_community_ids(fg):
-    from app.config import OUTPUT_DIR, RESTORED_DIR
+    from app.config import OUTPUT_DIR
     c = _client()
     _connect(c, fg.url)
     sid, _ = _detect(c, _roster_csv(), "roster.csv")
@@ -542,7 +541,7 @@ def test_a_slow_plan_is_waited_for_and_shown_as_the_active_step(fg, monkeypatch)
 
 def test_a_plan_timeout_blocks_confirm_until_retry_or_opt_out(fg, monkeypatch):
     monkeypatch.setenv("FAMILYGRAPH_ROSTER_TIMEOUT_S", "1")       # before app.config is imported
-    from app.config import KEYS_DIR, OUTPUT_DIR, RESTORED_DIR
+    from app.config import KEYS_DIR, OUTPUT_DIR
     fg.delay["plan"] = 2.5
     c = _client()
     _connect(c, fg.url)
@@ -569,7 +568,7 @@ def test_a_plan_timeout_blocks_confirm_until_retry_or_opt_out(fg, monkeypatch):
 
 def test_a_commit_timeout_leaves_no_partial_state(fg, monkeypatch):
     monkeypatch.setenv("FAMILYGRAPH_ROSTER_TIMEOUT_S", "1")       # before app.config is imported
-    from app.config import KEYS_DIR, LOG_FILE, OUTPUT_DIR, RESTORED_DIR
+    from app.config import KEYS_DIR, LOG_FILE, OUTPUT_DIR
     c = _client()
     _connect(c, fg.url)
     sid, _ = _detect(c, _roster_csv(), "roster.csv")
@@ -626,7 +625,7 @@ def test_one_family_graph_call_per_file_at_a_time(fg):
 
 def test_cancel_during_a_slow_commit_writes_nothing(fg, monkeypatch):
     monkeypatch.setenv("FAMILYGRAPH_ROSTER_TIMEOUT_S", "10")      # before app.config is imported
-    from app.config import KEYS_DIR, OUTPUT_DIR, RESTORED_DIR
+    from app.config import KEYS_DIR, OUTPUT_DIR
     c = _client()
     _connect(c, fg.url)
     sid, _ = _detect(c, _roster_csv(), "roster.csv")

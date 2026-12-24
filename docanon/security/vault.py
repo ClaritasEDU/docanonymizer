@@ -338,16 +338,23 @@ class SealedStore:
         return sorted(p.stem for p in d.glob("*.sealed")) if d.exists() else []
 
     def rotate(self, new_provider: KeyProvider) -> int:
-        """Re-wrap every record. Two passes: everything is re-wrapped in memory
-        before the first file is replaced, so a damaged record stops the
-        rotation with nothing changed."""
-        todo = []
-        for p in sorted(self.root.rglob("*.sealed")):
-            todo.append((p, self.vault.rewrap(json.loads(p.read_bytes()), new_provider)))
-        for p, env in todo:
-            write_private(p, json.dumps(env).encode())
+        """Re-wrap every record. First every record is opened, so a damaged one
+        stops the rotation with nothing changed. If the second pass is cut
+        short, run it again with the same two keys: records that already use
+        the new key are left as they are."""
+        files = sorted(self.root.rglob("*.sealed"))
+        for write in (False, True):
+            for p in files:
+                env = json.loads(p.read_bytes())
+                try:
+                    out = self.vault.rewrap(env, new_provider)
+                except WrongKey:
+                    _open(new_provider.key(), env)
+                    continue
+                if write:
+                    write_private(p, json.dumps(out).encode())
         self.vault = Vault(new_provider)
-        return len(todo)
+        return len(files)
 
 
 def default_provider(root: Path, env: Optional[dict] = None) -> KeyProvider:

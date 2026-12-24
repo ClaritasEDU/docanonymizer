@@ -221,7 +221,6 @@ def test_session_abandoned_at_preview_is_discarded():
 
 
 def test_expiry_never_touches_running_or_finished_sessions():
-    from pathlib import Path
     from app import pipeline
     from app.config import UPLOADS_DIR
     running = pipeline.new_session(UPLOADS_DIR / "a.txt", "a.txt", ["PERSON"], endpoint={})

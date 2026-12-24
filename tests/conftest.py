@@ -6,7 +6,6 @@ Each test runs against an isolated temp ROOT so endpoints.json / github.json
 
 from __future__ import annotations
 
-import importlib
 import sys
 import threading
 import time

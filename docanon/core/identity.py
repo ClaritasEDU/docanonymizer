@@ -394,7 +394,6 @@ def _apply(res: Resolution, ms: list[Mention], decisions: list[dict]) -> Resolut
     targets, so a decision keeps its meaning when matching is re-run."""
     ids = {m.id for m in ms}
     done: set[str] = set()
-    distinct: list[tuple[str, str]] = []
 
     def move(mids, target):
         for i in mids:
