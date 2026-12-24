@@ -36,8 +36,10 @@ Branch `claude/dazzling-lovelace-gjjzje`, from `b2f2d42`.
 | `516613c` | Tests for hidden content, hostile files and older formats. Limit on model answers |
 | `414e569` | Guides, changelog, PRD, business spec, project rules |
 | `7dbbfdc` | Client for the API |
+| `1fc0158` | CSV fix for Python 3.11 and 3.12, found by the pull request checks |
+| `5c607bc` | Tests no longer trip over random codes |
 
-The commit that adds this file comes after these.
+Commits that only touch this file are not listed.
 
 ## Done, by phase
 
