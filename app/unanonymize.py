@@ -17,6 +17,7 @@ roster layout is chosen from the file's cells, never its name.
 
 from __future__ import annotations
 
+import html
 import re
 import secrets
 import shutil
@@ -24,6 +25,7 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Union
+from urllib.parse import unquote
 
 from docanon.security.files import write_private
 
@@ -55,6 +57,25 @@ _REACHES_OUT_RE = re.compile(
     r"https?:|\\\\\\\\|\[\d+\]|\|.*!", re.I)
 
 
+# Word fields that fetch, link or run something. A run may split the code, so
+# all codes of a part are read as one string.
+_FIELD_RE = re.compile(r"INCLUDEPICTURE|INCLUDETEXT|DDE|\bLINK\b|DATABASE|IMPORT|MACROBUTTON|HYPERLINK|MERGEFIELD|\bRD\b", re.I)
+
+
+def _address_carries_data(source: Path, resolves) -> bool:
+    """A link in the AI's file whose address holds one of our identifiers:
+    after restoring, one click would send the name away. A plain mailto: is
+    how an email address normally looks."""
+    with zipfile.ZipFile(source) as z:
+        for n in z.namelist():
+            if n.endswith(".rels"):
+                for t in re.findall(r'Target="([^"]*)"', z.read(n).decode("utf-8", "replace")):
+                    t = unquote(html.unescape(t))
+                    if resolves(t) and not (t.lower().startswith("mailto:") and "?" not in t):
+                        return True
+    return False
+
+
 def _active_content(path: Path) -> bool:
     """Does an AI-returned file carry something that could move the restored
     names off this computer when it is opened?"""
@@ -66,6 +87,11 @@ def _active_content(path: Path) -> bool:
             if re.fullmatch(r"xl/worksheets/sheet\d*\.xml|xl/workbook\.xml", n):
                 x = z.read(n).decode("utf-8", "replace")
                 if any(_REACHES_OUT_RE.search(f) for f in re.findall(r"<(?:f|definedName)[^>]*>([^<]*)<", x)):
+                    return True
+            elif re.fullmatch(r"word/[^/]+\.xml", n):
+                x = z.read(n).decode("utf-8", "replace")
+                codes = "".join(re.findall(r"<w:(?:instrText|delInstrText)[^>]*>([^<]*)<", x)) + " ".join(re.findall(r'w:instr="([^"]*)"', x))
+                if _FIELD_RE.search(html.unescape(codes)):
                     return True
             elif n.endswith(".rels"):
                 x = z.read(n).decode("utf-8", "replace")
@@ -171,6 +197,7 @@ def restore_file(input_path: Path, index: KeyIndex, display_name: str = "") -> R
         suffix, out_path.name, len(index.key_names), index.size,
     )
 
+    leaks = out_ext in (".xlsx", ".docx") and _address_carries_data(Path(extracted.working_path), restorer.find)
     try:
         if suffix in ("xlsx", "xls", "ods"):
             result = scrub_xlsx(extracted.working_path, restorer, out_path, deep_clean=False,
@@ -192,7 +219,7 @@ def restore_file(input_path: Path, index: KeyIndex, display_name: str = "") -> R
     if out_ext == ".csv":
         # What an AI tool typed into a cell must not run when it is opened.
         _csv_make_safe(out_path)
-    elif out_ext in (".xlsx", ".docx") and _active_content(out_path):
+    elif out_ext in (".xlsx", ".docx") and (leaks or _active_content(out_path)):
         # Values only: an AI answer must not carry a formula or link that
         # sends the restored names out when the file is opened.
         report.active_content_removed = True

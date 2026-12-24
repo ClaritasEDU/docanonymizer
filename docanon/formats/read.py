@@ -148,10 +148,27 @@ def _read_html(path, lim, lang, tick) -> Document:
 
 # --------------------------------------------------------------------------- tables
 
+def _delimiter(text: str) -> str:
+    """The separator that gives the most lines the same width. The first line
+    alone can be a title."""
+    head = [x for x in text[:200_000].split("\n") if x.strip()][:30]
+
+    def score(c: str) -> tuple:
+        try:
+            widths = [len(r) for r in csv.reader(io.StringIO("\n".join(head), newline=""), delimiter=c) if r]
+        except csv.Error:
+            return 0, 0, c == ","
+        wide = [w for w in widths if w > 1]
+        if not wide:
+            return 0, 0, c == ","
+        top = max(set(wide), key=lambda w: (wide.count(w), w))
+        return wide.count(top), top, c == ","
+    return max(",;\t|", key=score)
+
+
 def _read_csv(path, lim, lang, tick) -> Document:
     text = _decode(path.read_bytes())
-    first = text.split("\n", 1)[0]
-    delim = max(",;\t|", key=lambda c: (first.count(c), c == ","))
+    delim = _delimiter(text)
     sec = Section("s1", "sheet")
     cells = 0
     old = csv.field_size_limit(lim.max_bytes)
@@ -267,6 +284,10 @@ def _read_xlsx(path, lim, lang, tick) -> Document:
     d.note("defined names", REMOVED, len(formulas.defined_names))
     with zipfile.ZipFile(path) as z:
         names = z.namelist()
+        parts = [z.read(n) for n in names if re.fullmatch(r"xl/worksheets/sheet\d*\.xml", n)]
+        d.note("page headers and footers", REMOVED, sum(len(re.findall(rb"<(?:odd|even|first)(?:Header|Footer)>[^<]", x)) for x in parts))
+        d.note("text boxes and shapes", REMOVED, sum(z.read(n).count(b"<a:t>") for n in names if re.fullmatch(r"xl/drawings/drawing\d*\.xml", n)),
+               detail="their text is not carried over")
         for what, pat in _XLSX_LAYERS:
             d.note(what, REMOVED, sum(1 for n in names if re.fullmatch(pat, n)))
     values.close()
@@ -277,6 +298,7 @@ def _read_xlsx(path, lim, lang, tick) -> Document:
 # --------------------------------------------------------------------------- docx
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 
 
@@ -325,7 +347,7 @@ class _Docx:
                         if x is not None and x.get(_W + "val") not in ("0", "false", "none"):
                             m.add(t)
                 yield from self.runs(ch, frozenset(m))
-            elif tag == _W + "t":
+            elif tag in (_W + "t", _M + "t"):
                 yield ch.text or "", marks
             elif tag in (_W + "tab", _W + "ptab"):
                 yield "\t", marks
@@ -435,6 +457,9 @@ def _read_docx(path, lim, lang, tick) -> Document:
             d.note("comments", REMOVED, sum(1 for _ in _xml(z.read("word/comments.xml")).iter(_W + "comment")))
         d.note("symbols", LOW_CONFIDENCE, sum(1 for _ in main.iter(_W + "sym")), detail="shown as a box")
         d.note("link addresses", REMOVED, sum(1 for _ in main.iter(_W + "hyperlink")))
+        d.note("equations", LOW_CONFIDENCE, sum(1 for _ in main.iter(_M + "oMath")), detail="kept as plain text")
+        d.note("decorative text (WordArt)", REMOVED, sum(1 for _ in main.iter("{urn:schemas-microsoft-com:vml}textpath")),
+               detail="its text is not carried over")
         cnt = lambda pat: sum(1 for n in x.names if re.fullmatch(pat, n))
         d.note("images", REMOVED, cnt(r"word/media/.*"), detail="text inside pictures is not carried over")
         d.note("embedded files", REMOVED, cnt(r"word/(?:embeddings|activeX)/.*"))
@@ -497,6 +522,7 @@ def _read_pptx(path, lim, lang, tick) -> Document:
                 elif sh.shape_type is not None and sh.shape_type not in (T.LINE,):
                     other += 1
         walk(slide.shapes)
+        other += sum(1 for _ in slide._element.iter(_MC + "AlternateContent"))
         if slide.has_notes_slide and slide.notes_slide.notes_text_frame is not None:
             for p in slide.notes_slide.notes_text_frame.paragraphs:
                 if p.text.strip():
@@ -504,7 +530,7 @@ def _read_pptx(path, lim, lang, tick) -> Document:
         d.sections.append(sec)
     d.note("slides", INCLUDED, len(slides))
     d.note("images", REMOVED, pics, detail="text inside pictures is not carried over")
-    d.note("charts and diagrams", REMOVED, charts + other)
+    d.note("charts, diagrams and special shapes", REMOVED, charts + other, detail="their text is not carried over")
     with zipfile.ZipFile(path) as z:
         cnt = lambda pat: sum(1 for n in z.namelist() if re.fullmatch(pat, n))
         d.note("comments", REMOVED, cnt(r"ppt/comments/.*"))
@@ -566,6 +592,40 @@ def _add_ocr(d, sec, page, where, n0, seen: Optional[set] = None):
     return n
 
 
+def _in(o: dict, b) -> bool:
+    return b[0] <= (o["x0"] + o["x1"]) / 2 <= b[2] and b[1] <= (o["top"] + o["bottom"]) / 2 <= b[3]
+
+
+def _angle(o: dict) -> int:
+    """Which way a character faces: 0, 90 (reads upwards), 180 or 270."""
+    m = o.get("matrix")
+    if not m:
+        return 0 if o.get("upright", True) else 90
+    a, b = m[0], m[1]
+    if abs(b) > abs(a):
+        return 90 if b > 0 else 270
+    return 180 if a < 0 and m[3] < 0 else 0
+
+
+def _turned(pg) -> tuple[list[str], bool]:
+    """Lines of text that do not run left to right, read the way a person
+    would after turning the page. Second value: some of it is at a slant."""
+    from pdfplumber.utils import extract_text
+    by: dict[int, list[dict]] = {}
+    slant = False
+    w, h = float(pg.width), float(pg.height)
+    for o in pg.chars:
+        k = _angle(o)
+        m = o.get("matrix")
+        slant |= bool(m) and min(abs(m[0]), abs(m[1])) > 0.2 * max(abs(m[0]), abs(m[1]))
+        if not k:
+            continue
+        x0, x1, t, b = o["x0"], o["x1"], o["top"], o["bottom"]
+        n = {90: (h - b, h - t, x0, x1), 270: (t, b, w - x1, w - x0), 180: (w - x1, w - x0, h - b, h - t)}[k]
+        by.setdefault(k, []).append({**o, "x0": n[0], "x1": n[1], "top": n[2], "bottom": n[3], "doctop": n[2], "upright": True})
+    return [x for cs in by.values() for x in extract_text(cs).split("\n") if x.strip()], slant
+
+
 def _read_pdf(path, lim, lang, tick) -> Document:
     import pdfplumber
     import pypdfium2 as pdfium
@@ -585,13 +645,15 @@ def _read_pdf(path, lim, lang, tick) -> Document:
                 tick("pages", i, total)
                 sec = Section(f"p{i}", "page")
                 n = 0
-                rest = pg
-                tables = [t for t in pg.find_tables() if len(t.rows) > 1]
+                turned, skewed = _turned(pg)
+                rest = pg.filter(lambda o: o.get("object_type") != "char" or _angle(o) == 0) if turned else pg
+                tables = [t for t in rest.find_tables() if len(t.rows) > 1]
                 for t in tables:
-                    x0, y0, x1, y1 = t.bbox
-                    rest = rest.filter(lambda o, b=(x0, y0, x1, y1): not (
-                        o.get("object_type") == "char" and b[0] <= (o["x0"] + o["x1"]) / 2 <= b[2]
-                        and b[1] <= (o["top"] + o["bottom"]) / 2 <= b[3]))
+                    # Only what sits in a real cell: text in the gap of an
+                    # irregular table is not in t.extract().
+                    boxes = [c for r in t.rows for c in r.cells if c]
+                    rest = rest.filter(lambda o, bs=boxes, w=t.bbox: not (o.get("object_type") == "char" and _in(o, w)
+                                                                         and any(_in(o, b) for b in bs)))
                 rows = []
                 for ln in rest.extract_text_lines(return_chars=True):
                     first = next((k for k, ch in enumerate(ln["chars"]) if k and ch["x0"] - ln["chars"][k - 1]["x1"] > 1.5
@@ -601,6 +663,10 @@ def _read_pdf(path, lim, lang, tick) -> Document:
                 for line in join_wrapped(rows, float(pg.width)):
                     n += 1
                     sec.blocks.append(Block(f"p{i}/b{n}", line))
+                for line in turned:
+                    n += 1
+                    sec.blocks.append(Block(f"p{i}/b{n}", line))
+                d.note("sideways text", LOW_CONFIDENCE if skewed else INCLUDED, len(turned), where=f"page {i}")
                 for ti, t in enumerate(tables, 1):
                     for r, row in enumerate(t.extract()):
                         for c, v in enumerate(row):
@@ -608,7 +674,11 @@ def _read_pdf(path, lim, lang, tick) -> Document:
                                                     row=r, col=c, table=ti))
                 for a in pg.annots or []:
                     data = a.get("data") or {}
-                    val = data.get("V")
+                    val, up = data.get("V"), data
+                    for _ in range(5):                      # the value may sit on the field above this box
+                        if val is not None or not (up := _resolve(up.get("Parent")) if isinstance(up, dict) else None):
+                            break
+                        val = up.get("V") if isinstance(up, dict) else None
                     if val is not None:
                         s = _pdf_str(val)
                         if s.strip():

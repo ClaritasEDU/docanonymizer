@@ -9,6 +9,8 @@ relatives). Mentions are joined only when that evidence says so:
   different IDs, birth dates or name suffixes      -> never the same person
   one kind agrees                                  -> separate, and ask
   a name alone, one candidate in the same document -> that person (listed)
+  a name alone on several rows of a table          -> separate, and ask
+  "John Smith" and "John Smith Jr."                -> separate, and ask
   a name alone, several candidates, or a first
   name on its own                                  -> unresolved, and ask
 
@@ -21,7 +23,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import asdict, dataclass, field
-from typing import Optional
+from typing import Iterable, Optional
 
 from . import normalize as nz
 from .detect import Finding, tables
@@ -51,6 +53,7 @@ class Mention:
     ids: dict = field(default_factory=dict)             # issuer -> normalized ID
     dob: str = ""
     evidence: dict = field(default_factory=dict)        # kind -> list of normalized values
+    split: bool = False                                 # its paragraph holds two people of this name
     full: str = ""                                      # row first + last name, when split over columns
 
     @property
@@ -114,10 +117,23 @@ def mentions_of(doc_id: str, doc: Document, found: list[Finding]) -> list[Mentio
     in_table: set[str] = set()
     for v in tables(doc):
         for r, cells in sorted(v.rows.items()):
-            fs = [(c, f) for c, b in sorted(cells.items()) for f in by_loc.get(b.loc, [])]
             in_table.update(b.loc for b in cells.values())
+            if v.form:
+                continue
+            fs = [(c, f) for c, b in sorted(cells.items()) for f in by_loc.get(b.loc, [])]
             rec = f"{doc_id}|{v.section.id}|{v.table}|{r}"
             out += _record(doc_id, rec, fs, v.columns, v.titles)
+        cards: dict[int, list] = {}
+        for (r, c), (tag, role, title, card) in v.form.items():
+            cards.setdefault(card, []).append(((r, c), tag, role, title))
+        for card, cs in cards.items():
+            out += _record(doc_id, f"{doc_id}|{v.section.id}|{v.table}|f{card}",
+                           [(at, f) for at, *_ in cs for f in by_loc.get(v.rows[at[0]][at[1]].loc, [])],
+                           {at: (tag, role) for at, tag, role, _ in cs}, {at: title for at, _, _, title in cs})
+        if v.form:
+            for r, cells in v.rows.items():
+                loose = [(-1, f) for c, b in sorted(cells.items()) if (r, c) not in v.form for f in by_loc.get(b.loc, [])]
+                out += _record(doc_id, f"{doc_id}|{v.section.id}|{v.table}|x{r}", loose, {}, {})
     for s in doc.sections:
         group: list[Finding] = []
         n = 0
@@ -159,6 +175,9 @@ def _record(doc_id, rec, fs, columns, titles) -> list[Mention]:
             m.full = " ".join(x for x in (sp["first"], sp.get("middle", ""), sp["last"]) if x)
     solo = len({m.name for m in ms}) == 1
     subject = [m for m in ms if m.role in _SELF] if columns else ms
+    if not columns and len(ms) > 1 and solo:
+        _nearest(ms, fs)
+        fs = [(c, f) for c, f in fs if f.type not in ("SID", "ID", "DOB")] if any(m.split for m in ms) else fs
     lead = subject[0].name if subject and len({m.name for m in subject}) == 1 else None
     for c, f in fs:
         if f.type == "PERSON":
@@ -191,9 +210,35 @@ def _record(doc_id, rec, fs, columns, titles) -> list[Mention]:
     return ms
 
 
-def _middle(m: Mention) -> str:
-    w = m.name.split()
-    return w[1] if len(w) == 3 else ""
+def _nearest(ms: list[Mention], fs) -> None:
+    """One paragraph, one name, two ID numbers: two people. Each number goes
+    to the mention before it, and no mention is assumed to be either."""
+    vals: dict[str, set[str]] = {}
+    for _, f in fs:
+        if f.type in ("SID", "ID", "DOB"):
+            vals.setdefault(f.type, set()).add(f.norm)
+    if not any(len(v) > 1 for v in vals.values()):
+        return
+    n = -1
+    for _, f in fs:
+        if f.type == "PERSON":
+            n += 1
+        elif f.type in vals:
+            m = ms[max(0, n)]
+            if f.type == "DOB":
+                m.dob = m.dob or f.norm
+            else:
+                m.ids.setdefault(f.type.lower(), f.norm)
+    for m in ms:
+        m.split = True
+
+
+def _middles_clash(a: str, b: str) -> bool:
+    """"Juan Carlos Lopez Garcia" and "Juan Pablo Ruiz Garcia". A middle name
+    that is missing or shortened is no contradiction."""
+    x, y = sorted((a.split()[1:-1], b.split()[1:-1]), key=len)
+    it = iter(y)
+    return not all(any(p.startswith(q) or q.startswith(p) for q in it) for p in x)
 
 
 def conflict(a: Mention, b: Mention) -> str:
@@ -205,16 +250,11 @@ def conflict(a: Mention, b: Mention) -> str:
     sa, sb = nz.suffix(a.text), nz.suffix(b.text)
     if sa and sb and sa != sb:
         return "different name suffixes"
-    ma, mb = _middle(a), _middle(b)
-    if ma and mb and not (ma.startswith(mb) or mb.startswith(ma)):
+    if _middles_clash(a.name, b.name):
         return "different middle names"
     if a.record == b.record and a.role != b.role and a.role and b.role:
         return "listed in different roles on one row"
     return ""
-
-
-def shared(a: Mention, b: Mention) -> list[str]:
-    return sorted(k for k in a.evidence if set(a.evidence[k]) & set(b.evidence.get(k, [])))
 
 
 def _has_evidence(m: Mention) -> bool:
@@ -222,10 +262,20 @@ def _has_evidence(m: Mention) -> bool:
 
 
 class _Clusters:
-    def __init__(self, ms: list[Mention]):
+    def __init__(self, ms: list[Mention], apart: Iterable[list[list[str]]] = ()):
         self.root = {m.id: m.id for m in ms}
         self.mem = {m.id: [m] for m in ms}
         self.why: dict[str, set[str]] = {m.id: set() for m in ms}
+        # What a clash can depend on, once per distinct value: a donor with
+        # 5,000 gifts is compared once, not 5,000 times.
+        self.sig = {m.id: {(tuple(sorted(m.ids.items())), m.dob, nz.suffix(m.text), m.name): m} for m in ms}
+        self.roles = {m.id: {m.record: {m.role}} for m in ms}
+        self.sides: dict[str, set[tuple[int, int]]] = {m.id: set() for m in ms}
+        for n, groups in enumerate(apart):               # a reviewer said: different people
+            for g, mids in enumerate(groups):
+                for i in mids:
+                    if i in self.sides:
+                        self.sides[i].add((n, g))
 
     def find(self, i: str) -> str:
         while self.root[i] != i:
@@ -233,30 +283,104 @@ class _Clusters:
         return i
 
     def clash(self, a: str, b: str) -> str:
-        for x in self.mem[a]:
-            for y in self.mem[b]:
+        side = dict(self.sides[a])
+        if any(side.get(n, g) != g for n, g in self.sides[b]):
+            return "a reviewer said these are different people"
+        for x in self.sig[a].values():
+            for y in self.sig[b].values():
                 c = conflict(x, y)
                 if c:
                     return c
+        ra, rb = self.roles[a], self.roles[b]
+        for rec in (ra if len(ra) < len(rb) else rb):
+            if rec in ra and rec in rb and any(p and q and p != q for p in ra[rec] for q in rb[rec]):
+                return "listed in different roles on one row"
         return ""
 
-    def join(self, a: str, b: str, why: str) -> bool:
+    def doubt(self, a: str, b: str) -> bool:
+        """"John Smith" and "John Smith Jr.": father and son as likely as one man."""
+        sa, sb = ({k[2] for k in self.sig[x]} for x in (a, b))
+        return ("" in sa) != ("" in sb) and bool((sa | sb) - {""}) and not (sa & sb)
+
+    def join(self, a: str, b: str, why: str, sure: bool = False) -> bool:
         a, b = self.find(a), self.find(b)
         if a == b:
             return True
-        if self.clash(a, b):
+        if self.clash(a, b) or not sure and self.doubt(a, b):
             return False
         if b < a:
             a, b = b, a
         self.root[b] = a
         self.mem[a] += self.mem.pop(b)
         self.why[a] |= self.why.pop(b) | {why}
+        self.sig[a].update(self.sig.pop(b))
+        self.sides[a] |= self.sides.pop(b)
+        for rec, r in self.roles.pop(b).items():
+            self.roles[a].setdefault(rec, set()).update(r)
         return True
+
+    def join_any(self, seen: dict, key, m: Mention, why: str, sure: bool = False) -> None:
+        """Join `m` to the first cluster under `key` it does not clash with."""
+        roots = seen.setdefault(key, [])
+        for i, r in enumerate(roots):
+            roots[i] = self.find(r)
+            if self.join(roots[i], m.id, why, sure):
+                roots[i] = self.find(m.id)
+                return
+        if len(roots) < 40:
+            roots.append(self.find(m.id))
+
+
+def _in_table(m: Mention) -> bool:
+    return not m.record.rsplit("|", 1)[-1].startswith("p")
+
+
+def _pool(ms: list[Mention]) -> dict[str, set[str]]:
+    out: dict[str, set[str]] = {}
+    for m in ms:
+        for k, v in m.evidence.items():
+            if v:
+                out.setdefault(k, set()).update(v)
+    return out
+
+
+def _ask_same(cl: _Clusters, roots: list[str], review: list[ReviewItem], why) -> None:
+    """Questions for clusters that share a name. A few: pair by pair. Many:
+    one question per set in which everyone could be the same person, then one
+    for each two sets that could still touch."""
+    item = lambda rs, w: review.append(ReviewItem("", "same_person", [cl.mem[r][0].id for r in rs], list(rs), w))
+    maybe = lambda a, b: "" if cl.clash(a, b) else why(a, b)
+    if len(roots) <= 4:
+        pairs = [(a, b, w) for i, a in enumerate(roots) for b in roots[i + 1:] if (w := maybe(a, b))]
+        if len(roots) > 2 and len(pairs) == len(roots) * (len(roots) - 1) // 2:
+            item(roots, pairs[0][2])
+        else:
+            for a, b, w in pairs:
+                item((a, b), w)
+        return
+    sets: list[tuple[list[str], str]] = []
+    for r in roots:
+        for n, (s, w) in enumerate(sets):
+            ws = [maybe(x, r) for x in (s if len(s) <= 40 else s[:20] + s[-20:])]
+            if all(ws):
+                s.append(r)
+                sets[n] = (s, w or ws[0])
+                break
+        else:
+            sets.append(([r], ""))
+    for s, w in sets:
+        if len(s) > 1:
+            item(s, w)
+    for i, (s, _) in enumerate(sets):
+        for t, _ in sets[i + 1:]:
+            hit = next(((a, b, w) for a in s[:10] for b in t[:10] if (w := maybe(a, b))), None)
+            if hit:
+                item(hit[:2], hit[2])
 
 
 def resolve(ms: list[Mention], decisions: Optional[list[dict]] = None) -> Resolution:
     by_id = {m.id: m for m in ms}
-    cl = _Clusters(ms)
+    cl = _Clusters(ms, [d["apart"] for d in decisions or [] if d.get("apart")])
     status: dict[str, str] = {}
     review: list[ReviewItem] = []
     groups: dict[str, list[Mention]] = {}
@@ -266,37 +390,23 @@ def resolve(ms: list[Mention], decisions: Optional[list[dict]] = None) -> Resolu
 
     # 1. One name repeated in one record is one person (unless roles differ).
     for g in groups.values():
-        seen: dict[str, Mention] = {}
+        seen: dict = {}
         for m in g:
-            if m.record in seen:
-                cl.join(seen[m.record].id, m.id, "same row or paragraph")
-            seen.setdefault(m.record, m)
-    # 2. Same issued ID; 3. two independent kinds of evidence. Evidence is
-    #    indexed so a 20,000-row sheet does not compare every pair.
+            if not m.split:
+                cl.join_any(seen, m.record, m, "same row or paragraph")
+    # 2. Same issued ID; 3. two independent kinds of evidence. Indexed, so a
+    #    20,000-row sheet does not compare every pair.
     for g in groups.values():
-        seen_id: dict[tuple, str] = {}
+        seen = {}
         for m in g:
             for iss, v in m.ids.items():
-                k = (iss, v)
-                if k in seen_id:
-                    cl.join(seen_id[k], m.id, "same ID number")
-                seen_id.setdefault(k, m.id)
-        ix: dict[tuple, list[Mention]] = {}
+                cl.join_any(seen, ("id", iss, v), m, "same ID number", True)
         for m in g:
-            for k, vs in m.evidence.items():
-                for v in vs:
-                    ix.setdefault((k, v), []).append(m)
-        near: dict[tuple[str, str], set[str]] = {}
-        for (k, _), hit in ix.items():
-            reps = list({cl.find(m.id): m for m in hit}.values())[:200]
-            for i, a in enumerate(reps):
-                for b in reps[i + 1:]:
-                    near.setdefault((a.id, b.id), set()).add(k)
-        dob = lambda a, b: bool(a.dob and a.dob == b.dob)
-        for (a, b), kinds in sorted(near.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-            n = len(kinds) + dob(by_id[a], by_id[b])
-            if n >= 2:
-                cl.join(a, b, "matching " + " and ".join(sorted(kinds) + (["birth date"] if dob(by_id[a], by_id[b]) else [])))
+            ev = [(k, v) for k, vs in sorted(m.evidence.items()) for v in vs[:6]] + ([("birth date", m.dob)] if m.dob else [])
+            for i, x in enumerate(ev):
+                for y in ev[i + 1:]:
+                    if x[0] != y[0]:
+                        cl.join_any(seen, (x, y), m, f"matching {x[0]} and {y[0]}")
 
     # 4. What is left with the same name.
     for g in groups.values():
@@ -306,46 +416,45 @@ def resolve(ms: list[Mention], decisions: Optional[list[dict]] = None) -> Resolu
             (rich if any(_has_evidence(x) for x in cl.mem[r]) else bare)[r] = m
         docs = {m.doc for m in g}
         if not rich and bare:
-            # A name alone, everywhere. One document: one token. Several: ask.
-            per: dict[str, str] = {}
-            for r in sorted(bare):
-                d = by_id[r].doc
-                if d in per:
-                    cl.join(per[d], r, "same name in the same document")
-                per.setdefault(d, r)
-            for r in {cl.find(x) for x in bare}:
+            # A name alone, everywhere. Mentions in the text of one document:
+            # one token. Two rows of a table, or two documents: ask.
+            rows = {r for r in bare if any(_in_table(x) for x in cl.mem[r])}
+            per: dict[str, list[str]] = {}
+            for r in sorted(bare, key=lambda r: (r not in rows, r)):
+                d = per.setdefault(by_id[r].doc, [])
+                if r in rows or len(d) != 1 or any(x.split for x in cl.mem[r]) or not cl.join(d[0], r, "same name in the same document"):
+                    # Only one plain-text mention stays open; the others join it.
+                    text = next((x for x in d if cl.find(x) not in rows), None) if r not in rows else None
+                    if text is None or any(x.split for x in cl.mem[cl.find(r)]) or not cl.join(text, r, "same name in the same document"):
+                        d.append(r)
+            left = sorted({cl.find(x) for x in bare})
+            for r in left:
                 status[r] = ASSUMED if len(cl.mem[r]) > 1 else AUTO
-            if len(docs) > 1:
-                review.append(ReviewItem("", "same_person", [m.id for m in g], sorted({cl.find(x) for x in per.values()}),
-                                         "the same name is in several files with nothing else to compare"))
+            _ask_same(cl, left, review, lambda a, b: "the same name is in several files with nothing else to compare" if len(docs) > 1
+                      else "the same name is there more than once, with nothing else to compare")
             continue
         roots = sorted({cl.find(r) for r in rich})
         for r in sorted(bare):
             m = by_id[r]
             here = [x for x in roots if any(y.doc == m.doc for y in cl.mem.get(cl.find(x), []))]
-            if len(roots) == 1 and here and not cl.clash(cl.find(roots[0]), cl.find(r)):
-                cl.join(roots[0], r, "the only person with this name in the document")
+            if len(roots) == 1 and here and not m.split and not any(map(_in_table, cl.mem[cl.find(r)])) and cl.join(roots[0], r, "the only person with this name in the document"):
                 status.setdefault(cl.find(roots[0]), ASSUMED)
+                roots = [cl.find(roots[0])]
             else:
                 status[r] = UNRESOLVED
                 review.append(ReviewItem("", "which_person", [x.id for x in cl.mem[cl.find(r)]], roots,
                                          "several people have this name" if len(roots) > 1
-                                         else "the name matches someone in another file"))
+                                         else "the name matches someone in another file" if not here else "it may be someone else with this name"))
         roots = sorted({cl.find(r) for r in roots})
-        ask = []
-        for i, a in enumerate(roots[:60]):
-            for b in roots[i + 1:60]:
-                if cl.clash(a, b):
-                    continue
-                k = {x for p in cl.mem[a] for q in cl.mem[b] for x in shared(p, q)}
-                disagree = [x for x in ("email", "phone", "address", "household", "relative")
-                            if any(p.evidence.get(x) for p in cl.mem[a]) and any(q.evidence.get(x) for q in cl.mem[b]) and x not in k]
-                if k or len(disagree) < 2:
-                    ask.append((a, b, k))
-        for a, b, k in ask:
-            review.append(ReviewItem("", "same_person", [cl.mem[a][0].id, cl.mem[b][0].id], [a, b],
-                                     f"same name and same {', '.join(sorted(k))}, nothing else to confirm it" if k
-                                     else "same name, not enough to tell them apart"))
+
+        def why(a, b):
+            va, vb = _pool(cl.mem[a]), _pool(cl.mem[b])
+            k = sorted(x for x in va if va[x] & vb.get(x, set()))
+            disagree = [x for x in va if x in vb and x not in k]
+            if k:
+                return f"same name and same {', '.join(k)}, nothing else to confirm it"
+            return "same name, not enough to tell them apart" if len(disagree) < 2 else ""
+        _ask_same(cl, roots, review, why)
 
     # 5. First name or surname alone: only the full name right beside it counts.
     full_by_part: dict[str, set[str]] = {}
@@ -411,6 +520,10 @@ def _apply(res: Resolution, ms: list[Mention], decisions: list[dict]) -> Resolut
         mids = [i for i in d.get("mentions", []) if i in ids]
         if d.get("item"):
             done.add(d["item"])
+        if d.get("apart"):
+            for i in (g[0] for g in d["apart"] if g and g[0] in ids):
+                res.persons[res.of[i]].status = REVIEWED
+            continue
         if not mids:
             continue
         act = d["action"]

@@ -167,6 +167,7 @@ def _w_docx(doc, edits, titles, fit_tokens: bool = False) -> bytes:
     """`fit_tokens`: small table text, so a token stays on one line in a PDF."""
     from docx import Document as New
     from docx.shared import Pt
+    from docx.table import _Cell
 
     d = New()
     for rid, rel in list(d.part.package.rels.items()):
@@ -199,8 +200,9 @@ def _w_docx(doc, edits, titles, fit_tokens: bool = False) -> bytes:
                 t = d.add_table(rows=max(c.row for c in cells) + 1, cols=max(c.col for c in cells) + 1)
                 t.style = "Table Grid"
                 size = max(4, min(9, 20 / len(t.columns))) if fit_tokens else None
+                grid = [tr.tc_lst for tr in t._tbl.tr_lst]       # t.cell() rebuilds the whole grid on every call
                 for c in cells:
-                    fill(t.cell(c.row, c.col).paragraphs[0], c, size)
+                    fill(_Cell(grid[c.row][c.col], t).paragraphs[0], c, size)
                 i = j
                 continue
             if b.kind == "heading":

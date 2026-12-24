@@ -222,10 +222,10 @@
         const ms = q.mentions;
         if (q.kind === "same_person") {
           const per = q.candidates.map(c => byId[c]).filter(Boolean);
-          return el("div", { class: "q" }, el("strong", {}, `Is this one person? ${ms[0].text}`), el("div", { class: "dim" }, q.why),
-            el("ul", {}, per.slice(0, 6).map(p => el("li", {}, place(p.mentions[0]), el("div", { class: "dim" }, evidence(p.mentions[0]) || "nothing else known")))),
+          return el("div", { class: "q" }, el("strong", {}, `Is this one person? ${ms[0].text}${per.length > 2 ? ` (${per.length} entries)` : ""}`), el("div", { class: "dim" }, q.why),
+            el("ul", {}, per.slice(0, 6).map(p => el("li", {}, place(p.mentions[0]), el("div", { class: "dim" }, evidence(p.mentions[0]) || "nothing else known"))), per.length > 6 && el("li", {}, `and ${per.length - 6} more`)),
             el("div", { class: "row" }, btn("SAME PERSON", () => send({ action: "same", item: q.id, target: ms[0].id, mentions: per.slice(1).map(p => p.mentions[0].id).concat(ms.slice(1).map(m => m.id)), whole_person: true }), "main"),
-              btn("DIFFERENT PEOPLE", () => send({ action: "different", item: q.id, mentions: [ms[0].id] }), "main")));
+              btn(per.length > 2 ? "ALL DIFFERENT PEOPLE" : "DIFFERENT PEOPLE", () => send({ action: "different", item: q.id, mentions: ms.map(m => m.id) }), "main")));
         }
         return el("div", { class: "q" }, el("strong", {}, `Who is "${ms[0].text}"?`), el("div", { class: "dim" }, q.why), el("ul", {}, ms.slice(0, 4).map(m => el("li", {}, place(m))), ms.length > 4 && el("li", {}, `and ${ms.length - 4} more places`)),
           el("div", { class: "row" }, q.candidates.slice(0, 12).map(c => byId[c]).filter(Boolean).map(p => btn(`${p.display}${evidence(p.mentions[0]) ? " (" + evidence(p.mentions[0]).slice(0, 60) + ")" : ""}`, () => send({ action: "same", item: q.id, target: p.mentions[0].id, mentions: ms.map(m => m.id) }))),
@@ -413,7 +413,7 @@
       out.replaceChildren(rep(j.result.report), btn("DOWNLOAD - HOLDS REAL NAMES", ev => save(`/jobs/${jid}/output`), "danger")); inp.value = "";
     }) });
     S.answer = "";
-    const rep = r => el("div", {}, el("p", { class: r.complete ? "good" : "warn" }, `${r.complete ? "[x]" : "[!]"} ${r.restored} codes restored${r.unresolved.length ? `, ${r.unresolved.length} not recognized and left as they are` : ""}.`), r.unresolved.slice(0, 20).map(x => el("div", { class: "dim" }, x)), r.removed.map(x => el("div", { class: "warn" }, "Left out: " + x)));
+    const rep = r => el("div", {}, el("p", { class: r.complete ? "good" : "warn" }, `${r.complete ? "[x]" : "[!]"} ${r.restored} codes restored${r.unresolved.length ? `, ${r.unresolved.length} not recognized and left as they are` : ""}.`), r.kept_short > 0 && el("p", { class: "warn" }, `[!] ${r.kept_short} shortened value${r.kept_short === 1 ? "" : "s"} (a birth year, a removed password) stay short: the row no longer shows whose they are.`), r.unresolved.slice(0, 20).map(x => el("div", { class: "dim" }, x)), r.removed.map(x => el("div", { class: "warn" }, "Left out: " + x)));
     return [el("p", {}, "Paste an answer, or choose a file the AI gave back. The names come back only here."), t, el("div", { class: "row" }, btn("RESTORE TEXT", async () => { const r = await api("POST", "/restorations", { case: S.cid, text: t.value }); out.replaceChildren(rep(r.report), el("section", { class: "box private" }, el("h2", {}, "RESTORED - private, holds real names"), el("pre", {}, r.text))); }, "main"), btn("CHOOSE A FILE", () => inp.click()), inp), out];
   }
 

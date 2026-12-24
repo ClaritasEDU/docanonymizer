@@ -459,7 +459,8 @@ def confirm_and_scrub(sess: Session, deselected: Optional[list[str]] = None,
         if ph:
             sess.accepted.append((ph.strip("[]").split("_", 1)[0], original))
         sess.registry.drop(original)
-    sess.accepted += [("", v) for v in sess.registry.skipped_amounts]
+    # Amounts the model was not allowed to mask are not accepted here: "48213"
+    # under "Student ID" looks like one too, and the final check must see it.
     off = set(deselected_types or [])
     if sess.allowed_tags:
         off |= VALID_TAGS - set(sess.allowed_tags)

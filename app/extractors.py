@@ -29,7 +29,8 @@ from docanon.core.errors import DocAnonError
 
 from docanon.formats import convert, ocr
 from docanon.formats.limits import Limits, check_file
-from docanon.formats.read import read
+from docanon.formats.read import _decode, read
+from docanon.formats.rtf import rtf_text
 
 from .config import MAX_UPLOAD_BYTES
 from .logging_setup import get_logger
@@ -134,13 +135,13 @@ def extract(path: Path) -> ExtractResult:
     elif suffix == "pptx" or suffix in IMAGES:
         result = _extract_pages(path)
     elif suffix in ("txt", "md", "rtf", "html", "htm"):
-        result = _extract_text(path)
         if suffix == "rtf":
-            result.text = _strip_rtf(result.text)
-            result.char_count = len(result.text)
+            text = rtf_text(path.read_bytes())
         elif suffix in ("html", "htm"):
-            result.text = _strip_html(result.text)
-            result.char_count = len(result.text)
+            text = read(path).text()
+        else:
+            text = _decode(path.read_bytes())
+        result = ExtractResult(text=text, char_count=len(text))
     else:
         raise ExtractError(f"unhandled suffix: .{suffix}")
 
@@ -159,42 +160,8 @@ def extract(path: Path) -> ExtractResult:
 # Per-format extractors
 # ---------------------------------------------------------------------------
 
-def _extract_text(path: Path) -> ExtractResult:
-    raw = path.read_bytes()
-    # Heuristic decode: try utf-8, fall back to latin-1.
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        text = raw.decode("latin-1", errors="replace")
-    return ExtractResult(text=text, char_count=len(text))
-
-
-def _strip_html(text: str) -> str:
-    # Rough HTML to text. PRD calls HTML "text only", so we don't need fidelity.
-    text = re.sub(r"(?is)<script[^>]*>.*?</script>", " ", text)
-    text = re.sub(r"(?is)<style[^>]*>.*?</style>", " ", text)
-    text = re.sub(r"(?is)<br\s*/?>", "\n", text)
-    text = re.sub(r"(?is)</p>", "\n\n", text)
-    text = re.sub(r"(?s)<[^>]+>", " ", text)
-    # Collapse extreme whitespace runs but keep newlines.
-    text = re.sub(r"[ \t\r\f\v]+", " ", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
-
-
-_RTF_CTRL = re.compile(r"\\[a-zA-Z]+-?\d* ?|\\['][0-9a-fA-F]{2}|[{}]")
-
-
-def _strip_rtf(text: str) -> str:
-    return _RTF_CTRL.sub("", text)
-
-
 def _extract_csv(path: Path) -> ExtractResult:
-    raw = path.read_bytes()
-    try:
-        decoded = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        decoded = raw.decode("latin-1", errors="replace")
+    decoded = _decode(path.read_bytes())
     rows: list[list[str]] = []
     text_parts: list[str] = []
     reader = csv.reader(io.StringIO(decoded))

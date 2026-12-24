@@ -386,6 +386,8 @@ class Engine:
 
     def _value_token(self, c: dict, tag: str, text: str) -> str:
         k = f"{tag}|{nz.normalize(tag, text)}"
+        if tag == "PHONE":                             # "555-0101 (Mia)" and "555-0101 (work)" restore differently
+            k += "|" + " ".join(w for w in re.findall(r"[^\W\d_]{2,}", nz.squash(text)) if w not in ("ext", "extension"))
         v = c["values"].get(k)
         if v is None:
             h = new_hex(c["tokens"])
@@ -447,7 +449,13 @@ class Engine:
                 if not mids or not set(mids) <= ids or (action == "same" and target not in ids) \
                         or (item is not None and item not in {q.id for q in res.review}):
                     raise DocAnonError("unknown mention or question", code="invalid_request")
-                c["decisions"].append({"action": action, "mentions": mids, "target": target, "item": item,
+                apart = []
+                q = next((q for q in res.review if q.id == item), None)
+                if action == "different" and q is not None and q.kind == "same_person":
+                    # Nobody moves: these stay the separate people they are,
+                    # whatever later files say.
+                    apart = [sorted(res.persons[p].mentions) for p in q.candidates]
+                c["decisions"].append({"action": action, "mentions": mids, "target": target, "item": item, "apart": apart,
                                        "whole_person": bool(whole_person), "each": bool(each), "by": actor.id, "at": iso(now())})
             else:
                 raise DocAnonError("unknown decision", code="invalid_request")
@@ -575,7 +583,8 @@ class Engine:
             target = target or d["target"]
             ir, edits, titles, originals, allowed, accepted, res = self._plan(c, did)
             data = write(ir, target, edits, titles)
-            issues, out = verify(data, target, originals=originals, allowed_values=allowed, accepted=accepted, limits=self.limits)
+            names = {f.text for k in self._ready_docs(c) for f in self._found(k) if f.type == "PERSON"} if self.profiles[c["profile"]].action("PERSON") != KEEP else ()
+            issues, out = verify(data, target, originals=originals, allowed_values=allowed, accepted=accepted, limits=self.limits, names=names)
             # Placement: where a value was replaced, the output holds the edit.
             for loc, ed in edits.items():
                 want = edited(ir.block(loc).text, ed)
@@ -841,6 +850,7 @@ class Engine:
             c["registry"] = {ms_old.get(k, k): v for k, v in c["registry"].items()}
             for x in c["decisions"]:
                 x["mentions"] = [ms_old.get(i, i) for i in x["mentions"]]
+                x["apart"] = [[ms_old.get(i, i) for i in g] for g in x["apart"]] if x.get("apart") else []
                 x["target"], x["item"] = ms_old.get(x.get("target"), x.get("target")), None
             for x in c["dispositions"]:
                 x["doc"] = remap.get(x.get("doc"), x.get("doc"))
@@ -878,7 +888,8 @@ def _clean_case(b: dict, profiles, actor: Actor) -> dict:
         want(re.fullmatch(r"[0-9A-F]{32}", h) and t["type"] in TYPES and isinstance(t["display"], str))
     want(all(isinstance(v, str) for v in c["people"].values()) and isinstance(c.get("registry", {}), dict))
     want(all(isinstance(t, list) and len(t) == 2 and t[0] in TYPES and isinstance(t[1], str) for t in c["terms"]))
-    want(all(isinstance(x, dict) and isinstance(x["mentions"], list) for x in c["decisions"]))
+    want(all(isinstance(x, dict) and isinstance(x["mentions"], list) and isinstance(x.get("apart") or [], list)
+             and all(isinstance(g, list) and all(isinstance(i, str) for i in g) for g in x.get("apart") or []) for x in c["decisions"]))
     want(all(isinstance(x, dict) and x["type"] in TYPES and isinstance(x["norm"], str) for x in c["dispositions"]))
     want(all(isinstance(x, dict) and isinstance(x["at"], str) and isinstance(x["by"], str) and isinstance(x["event"], str) for x in c["audit"]))
     docs = {}

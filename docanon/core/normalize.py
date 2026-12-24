@@ -105,7 +105,14 @@ def suffix(s: str) -> str:
 
 
 def identifier(s: str) -> str:
-    return re.sub(r"[\s-]", "", squash(s))          # leading zeros matter: "00123" is not "123"
+    """Leading zeros matter: "00123" is not "123". So does a dash between
+    digits, "1-23" is not "12-3", unless the number is long enough to have one
+    usual grouping (an SSN, an account)."""
+    t = re.sub(r"\s", "", squash(s))
+    bare = re.sub(r"[-.]", "", t)
+    if bare.isdigit() and len(bare) >= 9:
+        return bare
+    return re.sub(r"(?<=[^\W\d_])-|-(?=[^\W\d_])", "", t)
 
 
 def date(s: str) -> str:

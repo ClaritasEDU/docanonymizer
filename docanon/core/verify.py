@@ -22,9 +22,10 @@ import tempfile
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Iterable
 
 from . import normalize as nz
-from .detect import _COMMON, _WORDS, _METRIC, _names, detect, tables
+from .detect import _COMMON, _METRIC, _WORDS, _names, detect, header_type, name_words, tables, unclear
 from .ir import Document
 from .tokens import TOKEN_RE
 
@@ -98,13 +99,13 @@ def check_container(data: bytes, target: str) -> tuple[list[Issue], str]:
 
 
 def verify(data: bytes, target: str, *, originals: dict[str, str], allowed_values: set[str],
-           accepted: set[tuple[str, str]], limits=None) -> tuple[list[Issue], Document]:
+           accepted: set[tuple[str, str]], limits=None, names: Iterable[str] = ()) -> tuple[list[Issue], Document]:
     """`originals`: value -> type, everything replaced in this case.
     `allowed_values`: replacement strings that are not tokens (a birth year).
     `accepted`: (type, normal form) pairs a reviewer or the policy cleared."""
     issues, inner = check_container(data, target)
     doc = reopen(data, target, limits)
-    return issues + scan(doc, inner, originals=originals, allowed_values=allowed_values, accepted=accepted), doc
+    return issues + scan(doc, inner, originals=originals, allowed_values=allowed_values, accepted=accepted, names=names), doc
 
 
 def reopen(data: bytes, target: str, limits=None) -> Document:
@@ -117,9 +118,11 @@ def reopen(data: bytes, target: str, limits=None) -> Document:
 
 
 def scan(doc: Document, inner: str = "", *, originals: dict[str, str], allowed_values: set[str] = frozenset(),
-         accepted: set[tuple[str, str]] = frozenset(), accepted_types: set[str] = frozenset()) -> list[Issue]:
+         accepted: set[tuple[str, str]] = frozenset(), accepted_types: set[str] = frozenset(),
+         names: Iterable[str] = ()) -> list[Issue]:
     """Known originals, fresh detection and leftovers on re-read content.
-    `accepted_types`: types the operator chose not to mask at all."""
+    `accepted_types`: types the operator chose not to mask at all.
+    `names`: people masked anywhere in the case, also in other files."""
     issues: list[Issue] = []
     visible = doc.text()
     ok_norm = {n for _, n in accepted}
@@ -129,6 +132,7 @@ def scan(doc: Document, inner: str = "", *, originals: dict[str, str], allowed_v
     exact_hay = _strip_tokens(visible + "\n" + inner)
     raw_hay = nz.fold(_strip_tokens(visible + "\n" + inner))[0]
     digits = re.sub(r"(?<=\d)[ ().\-/]{1,2}(?=\d)", "", raw_hay)
+    numbers = set(re.findall(r"\d+", digits))
     for value, tag in originals.items():
         if nz.normalize(tag, value) in ok_norm:
             continue
@@ -136,12 +140,12 @@ def scan(doc: Document, inner: str = "", *, originals: dict[str, str], allowed_v
         d = re.sub(r"\D", "", value)
         hit = False
         if tag in ("PHONE", "ID", "FINANCIAL", "SID") and len(d) >= 7 and not re.search(r"[A-Za-z]{3}", value):
-            hit = bool(re.search(rf"(?<!\d){d[-10:]}(?!\d)", digits))
+            hit = d[-10:] in numbers
         # Very short values ("5", "TX") are ordinary text; the engine checks
         # those at the exact place they were replaced.
         if not hit and len(f) >= 4 and not (f.isdigit() and len(f) < 5):
             hit = f" {f} " in hay
-        if hit and not re.search(r"[A-Za-z]", f) or re.search(rf"(?<!\w){re.escape(value)}(?!\w)", exact_hay) and len(f) >= 4:
+        if hit and not re.search(r"[A-Za-z]", f) or len(f) >= 4 and value in exact_hay and re.search(rf"(?<!\w){re.escape(value)}(?!\w)", exact_hay):
             issues.append(issue("block", "residue", tag, "", value, "a replaced value is still in the output"))
         elif hit:
             # Only in another spelling: "Grace" was masked, "the grace of" was not.
@@ -169,14 +173,26 @@ def scan(doc: Document, inner: str = "", *, originals: dict[str, str], allowed_v
 
     # 5. leftovers
     first, last = _names("first_names"), _names("surnames")
-    metric = {(v.section.id, v.table, c) for v in tables(doc) for c, t in v.titles.items() if _METRIC.search(t)}
+    metric = {(v.section.id, v.table, c) for v in tables(doc) for c, t in v.titles.items() if _METRIC.search(t) and not header_type(t)[0]}
+    # Parts of masked names. An everyday word ("Grace") counts when capitalised.
+    parts: dict[str, bool] = {}
+    for full in {*names, *(v for v, tag in originals.items() if tag == "PERSON")}:
+        for w in name_words(full):
+            k = nz.unaccent(w).lower().removesuffix("'s")
+            if not unclear(w):
+                parts[k] = len(k) > 2
+            elif k in _WORDS and k in first | last:
+                parts.setdefault(k, False)
     for b in doc.blocks():
         text = nz.fold(b.text)[0]
         spans = claimed.get(b.loc, []) + [m.span() for m in TOKEN_RE.finditer(text)]
         free = lambda s, e: not any(a < e and s < z for a, z in spans)
-        for m in re.finditer(r"(?<![\w@.])[^\W\d_]['’\w-]{2,}(?!\w)", text):
+        for m in re.finditer(r"(?<![\w@.])[^\W\d_]['’\w-]+(?!\w)", text):
             w = nz.unaccent(m.group()).lower().removesuffix("'s").strip("'-")
-            if m.group()[0].isupper() and w in first | last and w not in _WORDS and w not in _COMMON and free(*m.span()):
+            t = m.group()
+            if w in parts and free(*m.span()) and (parts[w] or t[0].isupper() and (len(w) > 2 or not t.isupper())):
+                _leftover(issues, seen, accepted, ok_norm, "PERSON", b.loc, t, "part of a name that was masked elsewhere")
+            elif len(w) > 2 and t[0].isupper() and w in first | last and w not in _WORDS and w not in _COMMON and free(*m.span()):
                 _leftover(issues, seen, accepted, ok_norm, "PERSON", b.loc, m.group(), "a common name that nothing else flagged")
         sec = b.loc.split("/")[0]
         if b.kind == "cell" and (sec, b.table, b.col) in metric:
