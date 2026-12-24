@@ -2,7 +2,7 @@
 
 For an NVIDIA DGX Spark, or any Linux machine with an arm64 or amd64 processor. Staff open it in a browser on the office network or VPN. Do not put it on the public internet.
 
-**Before real files go in**, the owner approves the go-live. That approval is not part of this repository. Read "What was and was not tested" in [IMPLEMENTATION-STATUS.md](../IMPLEMENTATION-STATUS.md) first.
+**Before real files go in**, the owner approves the go-live. That approval is not part of this repository. Read "The short version" and "Test evidence" in [IMPLEMENTATION-STATUS.md](../IMPLEMENTATION-STATUS.md) first.
 
 ## What runs
 
