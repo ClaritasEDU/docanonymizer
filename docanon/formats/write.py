@@ -163,8 +163,10 @@ def _w_xlsx(doc, edits, titles) -> bytes:
     return _normalize_zip(buf.getvalue())
 
 
-def _w_docx(doc, edits, titles) -> bytes:
+def _w_docx(doc, edits, titles, fit_tokens: bool = False) -> bytes:
+    """`fit_tokens`: small table text, so a token stays on one line in a PDF."""
     from docx import Document as New
+    from docx.shared import Pt
 
     d = New()
     for rid, rel in list(d.part.package.rels.items()):
@@ -178,10 +180,12 @@ def _w_docx(doc, edits, titles) -> bytes:
     p.created = p.modified = _EPOCH
     p.revision = 1
 
-    def fill(par, b: Block) -> None:
+    def fill(par, b: Block, size=None) -> None:
         for text, marks in edited_marks(b, edits.get(b.loc, [])):
             r = par.add_run(_XML_BAD.sub("", text))
             r.bold, r.italic, r.underline = ("b" in marks) or None, ("i" in marks) or None, ("u" in marks) or None
+            if size:
+                r.font.size = Pt(size)
 
     for s in doc.sections:
         i = 0
@@ -194,8 +198,9 @@ def _w_docx(doc, edits, titles) -> bytes:
                 cells = s.blocks[i:j]
                 t = d.add_table(rows=max(c.row for c in cells) + 1, cols=max(c.col for c in cells) + 1)
                 t.style = "Table Grid"
+                size = max(4, min(9, 20 / len(t.columns))) if fit_tokens else None
                 for c in cells:
-                    fill(t.cell(c.row, c.col).paragraphs[0], c)
+                    fill(t.cell(c.row, c.col).paragraphs[0], c, size)
                 i = j
                 continue
             if b.kind == "heading":
@@ -255,13 +260,12 @@ def _w_md(doc, edits, titles) -> bytes:
 
 def _w_pdf(doc, edits, titles) -> bytes:
     """A new PDF laid out from our own clean DOCX."""
-    from .convert import TARGET, convert
+    from .convert import convert
     from .limits import Limits
     with tempfile.TemporaryDirectory(prefix="docanon-pdf-") as td:
         src = Path(td) / "x.docx"
-        src.write_bytes(_w_docx(doc, edits, titles))
-        TARGET.setdefault("docx", "pdf")
-        out, _ = convert(src, "docx", Path(td), Limits())
+        src.write_bytes(_w_docx(doc, edits, titles, fit_tokens=True))
+        out, _ = convert(src, "docx", Path(td), Limits(), target="pdf")
         return out.read_bytes()
 
 

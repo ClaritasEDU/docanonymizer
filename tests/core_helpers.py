@@ -17,7 +17,7 @@ class StubModel:
         return json.dumps([{"text": t, "type": k} for t, k in self.items if t in prompt])
 
 
-def engine(items=(), **kw):
+def engine(items=(("Ava Lee", "PERSON"), ("Mia Lee", "PERSON")), **kw):
     from docanon.core.engine import Engine
     from docanon.security.store import MemoryStore
     kw.setdefault("model", StubModel(items))

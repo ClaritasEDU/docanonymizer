@@ -108,7 +108,8 @@ def mentions_of(doc_id: str, doc: Document, found: list[Finding]) -> list[Mentio
     """People in one document with the evidence beside each."""
     by_loc: dict[str, list[Finding]] = {}
     for f in found:
-        by_loc.setdefault(f.loc, []).append(f)
+        if f.source != "wrapped":                      # the second half of a name cut by a line break
+            by_loc.setdefault(f.loc, []).append(f)
     out: list[Mention] = []
     in_table: set[str] = set()
     for v in tables(doc):

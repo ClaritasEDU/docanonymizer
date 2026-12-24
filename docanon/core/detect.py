@@ -92,8 +92,9 @@ PATTERNS: list[tuple[str, re.Pattern, Optional[Callable[[str], bool]]]] = [
     ("ADDRESS", re.compile(r"(?i)\bP\.?\s?O\.?\s?Box\s+\d+(?:,?[ \t]*[A-Z][A-Za-z]+(?:[ \t][A-Z][A-Za-z]+)?,?[ \t]+[A-Z]{2}(?:[ \t]+\d{5}(?:-\d{4})?)?)?"), None),
     ("ADDRESS", re.compile(r"\b[A-Z][a-z]+(?:[ ][A-Z][a-z]+)?,?[ ]+(?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY)[ ]+\d{5}(?:-\d{4})?\b"), None),
     # labelled values
-    ("DOB", re.compile(rf"(?i)\b(?:d\.?o\.?b\.?|date of birth|birth ?date|birthday|born(?: on)?|nacid[oa] el)\b\W{{0,4}}(?P<v>{_D})"), None),
+    ("DOB", re.compile(rf"(?i)\b(?:d\.?o\.?b\.?|date of birth|birth ?date|birthday|born(?: on)?|nacid[oa] el|naci[oó](?: el)?|fecha de nacimiento)(?!\w)\W{{0,4}}(?P<v>{_D})"), None),
     ("SID", re.compile(r"(?i)\b(?:student|employee|member|donor|badge|patient|parishioner|family|household|mrn|user|constituent|teacher|staff|case|policy)[ _-]*(?:id|no\.?|number|num|#)(?:\s*(?:is|number|no\.?|[:#=]))*\s*(?P<v>(?=[\w-]*\d)[A-Za-z0-9][\w-]{1,24})"), None),
+    ("SID", re.compile(r"(?<![\w-])I\.?D\.?(?: ?(?:#|[Nn]o\.?|[Nn]umber))?\s*[:#=]?\s*(?P<v>(?=[\w-]*\d{3})[A-Za-z0-9][\w-]{2,24})"), None),
     ("ID", re.compile(r"(?i)\b(?:ssn|social security(?: number| no\.?)?|ein|itin|tax id|passport|driver'?s? licen[cs]e|dl)(?:\s*(?:is|number|no\.?|[:#=]))*\s*(?P<v>(?=[\w-]*\d)[A-Za-z0-9][\w-]{3,20})"), None),
     ("FINANCIAL", re.compile(r"(?i)\b(?:account|acct|routing|aba|iban|check(?:ing)? account|card)(?:\s*(?:is|ending(?: in)?|number|no\.?|num|[.:#=]))*\s*(?P<v>\d[\d -]{2,24}\d)"), None),
     ("PHONE", re.compile(r"(?i)\b(?:phone|cell|mobile|tel|telephone|fax|whatsapp|call|text)(?:\s*(?:is|at|number|no\.?|me at|[.:#=]))*\s*(?P<v>\d{10,11}|\d{3}[-. ]\d{4})\b"), None),
@@ -373,7 +374,7 @@ def alias_findings(doc: Document, found: list[Finding]) -> list[Finding]:
     full, parts = set(), set()
     first, last = _names("first_names"), _names("surnames")
     for f in found:
-        if f.type != "PERSON":
+        if f.type != "PERSON" or f.source == "wrapped":
             continue
         ws = [w.strip(".,'’") for w in nz.fold(f.text)[0].split()]
         ws = [w for w in ws if len(w) > 2 and w[:1].isupper() and nz.squash(w) not in nz.TITLES | nz.SUFFIXES]
@@ -403,6 +404,8 @@ def value_findings(doc: Document, found: list[Finding]) -> list[Finding]:
     grade column says nothing about "12" elsewhere."""
     vals: dict[str, str] = {}
     for f in found:
+        if f.source == "wrapped":
+            continue
         t = nz.fold(f.text)[0].strip()
         digits = sum(c.isdigit() for c in t)
         if f.type in ("PERSON", "GENDER", "GRADE", "DEMO", "RELIGION", "HOUSEHOLD") and f.type != "HOUSEHOLD":
@@ -420,6 +423,37 @@ def value_findings(doc: Document, found: list[Finding]) -> list[Finding]:
             tag = vals.get(m.group().casefold())
             if tag:
                 out.append(Finding(b.loc, ix[s], ix[e - 1] + 1, b.text[ix[s]:ix[e - 1] + 1], tag, "repeat"))
+    return out
+
+
+def wrap_findings(doc: Document) -> list[Finding]:
+    """Values cut by a line break: "... ask for Ava" / "Lee tomorrow". Only
+    after a line long enough to have been wrapped, so a list of names, one per
+    line, is never glued together."""
+    if doc.source_type not in ("txt", "md", "pdf", "png", "jpg", "tiff", "image"):
+        return []
+    last = _names("surnames")
+    out = []
+    for sec in doc.sections:
+        longest = max((len(b.text) for b in sec.blocks if b.kind != "cell"), default=0)
+        for a, b in zip(sec.blocks, sec.blocks[1:]):
+            if "cell" in (a.kind, b.kind) or len(a.text) < max(40, 0.6 * min(longest, 100)) or not b.text.strip():
+                continue
+            left, right = a.text.rstrip(), b.text.lstrip()
+            cut = left.rfind(" ", 0, max(0, len(left) - 60)) + 1
+            tail, head = left[cut:], (right[:60].rsplit(" ", 1)[0] if len(right) > 60 else right)
+            glue = "" if tail.endswith("-") else " "
+            j, k = len(tail), len(tail) + len(glue)
+            whole = Block("w", tail + glue + head)
+            for f in pattern_findings(whole) + name_findings(whole):
+                if not f.start < j or not f.end > k:
+                    continue
+                before = tail[f.start:].split()
+                if f.type == "PERSON" and len(before) > 1 and nz.unaccent(before[-1]).lower().strip(".,") in last:
+                    continue                                   # already a full name; the next line starts another
+                lead = len(b.text) - len(b.text.lstrip())
+                out.append(Finding(a.loc, cut + f.start, len(left), f.text, f.type, "wrap"))
+                out.append(Finding(b.loc, lead, lead + f.end - k, right[:f.end - k], f.type, "wrapped"))
     return out
 
 
@@ -537,7 +571,10 @@ _INJECT = re.compile(r"(?i)\b(ignore|disregard|forget)\b.{0,30}\b(previous|prior
 
 # --------------------------------------------------------------------------- merge
 
-_RANK = {"term": 6, "column": 5, "pattern": 4, "model": 3, "names": 2, "alias": 1, "repeat": 4}
+# "wrap": a value that starts at the end of a line and ends on the next one.
+# Its text is the whole value; "wrapped" is the rest on the next line, which
+# is removed when the value is replaced.
+_RANK = {"wrap": 8, "wrapped": 7, "term": 6, "column": 5, "pattern": 4, "model": 3, "names": 2, "alias": 1, "repeat": 4}
 
 
 def merge(doc: Document, found: list[Finding]) -> list[Finding]:
@@ -564,7 +601,8 @@ def merge(doc: Document, found: list[Finding]) -> list[Finding]:
             best = max(group, key=lambda g: (g.end - g.start, _RANK[g.source]))
             role = next((g.role for g in group if g.role and g.type == best.type), "")
             src = max((g for g in group if g.type == best.type), key=lambda g: _RANK[g.source]).source
-            out.append(Finding(loc, s, e, text[s:e], best.type, src, role))
+            whole = best.source in ("wrap", "wrapped")
+            out.append(Finding(loc, s, e, best.text if whole else text[s:e], best.type, best.source if whole else src, role))
         for f in fs:
             # A column of people already split into two names keeps the split.
             if group and f.start < end:
@@ -599,7 +637,7 @@ def detect(doc: Document, *, model: Optional[Model] = None, terms: Iterable[tupl
                 hits += [Finding(b.loc, s, e, b.text[s:e], "PERSON", "names") for s, e in ner.people(b.text)]
         found += hits
         injected += bool(_INJECT.search(folded[0]))
-    found += term_findings(doc, terms)
+    found += term_findings(doc, terms) + wrap_findings(doc)
     if injected:
         doc.note("text that reads like instructions to an AI", LOW_CONFIDENCE, injected,
                  detail="ignored by detection - check it is meant to be shared")

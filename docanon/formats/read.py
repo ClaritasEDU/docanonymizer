@@ -517,16 +517,52 @@ def _read_pptx(path, lim, lang, tick) -> Document:
 _WORD = re.compile(r"\w{2,}")
 
 
+def join_wrapped(rows: list[tuple[str, tuple, float]], width: float) -> list[str]:
+    """Visual lines -> paragraphs. A line continues on the next one when it
+    ran to the right edge: the next line's first word would not have fitted.
+    `rows`: (text, (left, top, right, bottom), width of the first word)."""
+    out: list[str] = []
+    edge = max((r[1][2] for r in rows), default=0)
+    prev = None
+    for text, box, first in rows:
+        text = text.strip()
+        if not text:
+            continue
+        if prev is not None:
+            pbox = prev
+            high = max(1, pbox[3] - pbox[1])
+            if pbox[2] > 0.6 * width and pbox[2] + first > edge and -high < box[1] - pbox[3] < 1.2 * high \
+                    and abs(box[0] - pbox[0]) < 0.25 * width:
+                glue = "" if re.search(r"\w-$", out[-1]) else " "
+                out[-1] = unwrap(out[-1] + glue + text)
+                prev = box
+                continue
+        out.append(text)
+        prev = box
+    return out
+
+
+_CUT_TOKEN = re.compile(r"\[[A-Z]{2,12}_[0-9A-F\s]{32,48}\]")
+
+
+def unwrap(text: str) -> str:
+    """Table cells and lines broken by layout, not by the author. One of our
+    own tokens cut in two is put back together."""
+    text = re.sub(r"(?<=\w-)\n(?=\w)", "", text)
+    return _CUT_TOKEN.sub(lambda m: re.sub(r"\s", "", m.group()), text).replace("\n", " ")
+
+
 def _add_ocr(d, sec, page, where, n0, seen: Optional[set] = None):
     """Append OCR lines. With `seen` (words the text layer already has), only
     lines that add something - text inside a picture on a normal page."""
     n = n0
-    for ln in page.lines:
-        words = {w.lower() for w in _WORD.findall(ln.text)}
+    wide = max((ln.box[2] for ln in page.lines), default=0)
+    for text in join_wrapped([(ln.text, ln.box, ln.first_width) for ln in page.lines], max(wide, page.width)):
+        words = {w.lower() for w in _WORD.findall(text)}
         if seen is not None and (not words or len(words & seen) >= 0.6 * len(words)):
             continue
         n += 1
-        sec.blocks.append(Block(f"{sec.id}/b{n}", ln.text, kind="image_text"))
+        sec.blocks.append(Block(f"{sec.id}/b{n}", text, kind="image_text"))
     return n
 
 
@@ -556,14 +592,19 @@ def _read_pdf(path, lim, lang, tick) -> Document:
                     rest = rest.filter(lambda o, b=(x0, y0, x1, y1): not (
                         o.get("object_type") == "char" and b[0] <= (o["x0"] + o["x1"]) / 2 <= b[2]
                         and b[1] <= (o["top"] + o["bottom"]) / 2 <= b[3]))
-                for line in (rest.extract_text() or "").split("\n"):
-                    if line.strip():
-                        n += 1
-                        sec.blocks.append(Block(f"p{i}/b{n}", line))
+                rows = []
+                for ln in rest.extract_text_lines(return_chars=True):
+                    first = next((k for k, ch in enumerate(ln["chars"]) if k and ch["x0"] - ln["chars"][k - 1]["x1"] > 1.5
+                                  or ch["text"] == " "), len(ln["chars"]))
+                    rows.append((ln["text"], (ln["x0"], ln["top"], ln["x1"], ln["bottom"]),
+                                 ln["chars"][max(0, first - 1)]["x1"] - ln["x0"]))
+                for line in join_wrapped(rows, float(pg.width)):
+                    n += 1
+                    sec.blocks.append(Block(f"p{i}/b{n}", line))
                 for ti, t in enumerate(tables, 1):
                     for r, row in enumerate(t.extract()):
                         for c, v in enumerate(row):
-                            sec.blocks.append(Block(f"p{i}/t{ti}/r{r}/c{c}", v or "", kind="cell",
+                            sec.blocks.append(Block(f"p{i}/t{ti}/r{r}/c{c}", unwrap(v or ""), kind="cell",
                                                     row=r, col=c, table=ti))
                 for a in pg.annots or []:
                     data = a.get("data") or {}

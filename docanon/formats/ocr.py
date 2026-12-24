@@ -19,11 +19,14 @@ MIN_PAGE = 75.0          # below this mean, the page needs a person
 class OcrLine:
     text: str
     confidence: float
+    box: tuple = (0, 0, 0, 0)          # left, top, right, bottom in pixels
+    first_width: float = 0              # width of the first word
 
 
 @dataclass
 class OcrPage:
     lines: list[OcrLine] = field(default_factory=list)
+    width: int = 0
     confidence: float = 0.0
     weak_words: int = 0
     words: int = 0
@@ -62,17 +65,21 @@ def ocr(image, lang: str = "eng", timeout: int = 120) -> OcrPage:
         raise LimitExceeded("text recognition took too long") from None
     if p.returncode != 0:
         raise UnreadableDocument("text recognition failed on this image", code="ocr_failed")
-    return _parse(p.stdout.decode("utf-8", "replace"))
+    page = _parse(p.stdout.decode("utf-8", "replace"))
+    page.width = image.width
+    return page
 
 
 def _parse(tsv: str) -> OcrPage:
     page = OcrPage()
-    cur, words, confs = None, [], []
+    cur, words, confs, boxes = None, [], [], []
     all_conf: list[float] = []
 
     def flush():
         if words:
-            page.lines.append(OcrLine(" ".join(words), sum(confs) / len(confs)))
+            page.lines.append(OcrLine(" ".join(words), sum(confs) / len(confs),
+                                      (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes),
+                                       max(b[3] for b in boxes)), boxes[0][2] - boxes[0][0]))
 
     for row in tsv.splitlines()[1:]:
         c = row.split("\t")
@@ -81,8 +88,10 @@ def _parse(tsv: str) -> OcrPage:
         key, conf = (c[2], c[3], c[4]), float(c[10])
         if key != cur:
             flush()
-            cur, words, confs = key, [], []
+            cur, words, confs, boxes = key, [], [], []
         words.append(c[11].strip())
+        x, y, w, h = (int(v) for v in c[6:10])
+        boxes.append((x, y, x + w, y + h))
         confs.append(conf)
         all_conf.append(conf)
     flush()

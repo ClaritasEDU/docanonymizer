@@ -59,12 +59,12 @@ def limit_process(lim: Limits):
     return apply if os.name == "posix" else None
 
 
-def convert(src: Path, kind: str, workdir: Path, lim: Limits) -> tuple[Path, str]:
+def convert(src: Path, kind: str, workdir: Path, lim: Limits, target: str = "") -> tuple[Path, str]:
     exe = shutil.which("soffice") or shutil.which("libreoffice")
     if not exe:
         raise UnsupportedFormat("LibreOffice is not installed, so this older format cannot be read",
                                 code="converter_unavailable")
-    target = TARGET[kind]
+    target = target or TARGET[kind]
     job = Path(tempfile.mkdtemp(prefix="docanon-conv-", dir=workdir))
     profile, out = job / "profile", job / "out"
     (profile / "user").mkdir(parents=True)

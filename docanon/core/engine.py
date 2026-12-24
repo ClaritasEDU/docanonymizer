@@ -414,7 +414,10 @@ class Engine:
         own neutral token; every "same person?" stays two people."""
         with self._lock(cid):
             c = self._case(cid, actor, "review")
-            for q in self._resolve(c)[1].review:
+            open_items = self._resolve(c)[1].review
+            if not open_items:
+                return 0                                    # nothing changed: approvals stay valid
+            for q in open_items:
                 c["decisions"].append({"action": "unknown", "mentions": q.mentions if q.kind == "which_person" else [],
                                        "item": q.id, "target": None, "each": False, "by": actor.id, "at": iso(now())})
             self._touched(c)
@@ -484,9 +487,15 @@ class Engine:
         edits: dict[str, list] = {}
         originals: dict[str, str] = {}
         allowed: set[str] = set()
+        kept = False
         for f in found:
-            if (f.type, f.norm) in accepted or pol.action(f.type) == KEEP:
+            if (f.type, f.norm) in accepted or pol.action(f.type) == KEEP or (kept and f.source == "wrapped"):
                 accepted.add((f.type, f.norm))
+                kept = True
+                continue
+            kept = False
+            if f.source == "wrapped":
+                edits.setdefault(f.loc, []).append((f.start, f.end, ""))
                 continue
             act = pol.action(f.type)
             if f.type == "PERSON":
@@ -527,7 +536,7 @@ class Engine:
                 b = out.block(loc)
                 if target in ("xlsx", "csv") and (b is None or b.text.lstrip("'") != want.lstrip("'")):
                     issues.append(issue("block", "residue", "", loc, "", "a replacement is not where it should be"))
-            here = {idn._mid(did, f) for f in self._found(did) if f.type == "PERSON"}
+            here = {idn._mid(did, f) for f in self._found(did) if f.type == "PERSON" and f.source != "wrapped"}
             for q in res.review:
                 if here & set(q.mentions):
                     issues.append(issue("review", "identity", "PERSON", q.id, "", q.why))

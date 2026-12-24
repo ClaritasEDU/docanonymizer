@@ -426,7 +426,10 @@ def _backstop(sess: Session) -> None:
     in_text = sess.extract.text
     for f in found:
         v, tag = f.text.strip(), TO_APP.get(f.type, f.type)
-        if v and v in in_text and not _COMMUNITY_SHAPE.fullmatch(v) and not is_plain_amount(v) and tag in VALID_TAGS:
+        if f.source == "wrap":                         # cut by a line break: take it as it stands in the text
+            m = re.search(r"\s*".join(map(re.escape, re.sub(r"\s", "", v))), in_text)
+            v = m.group() if m else v
+        if f.source != "wrapped" and v and v in in_text and not _COMMUNITY_SHAPE.fullmatch(v) and not is_plain_amount(v) and tag in VALID_TAGS:
             add(v, tag, "structure")
     if added:
         log.info("session %s backstop added: column_consensus=%d patterns=%d structure=%d",
