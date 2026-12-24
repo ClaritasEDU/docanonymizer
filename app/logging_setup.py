@@ -9,6 +9,8 @@ NEVER log PII values. Modules log metadata only (counts, types, sizes).
 from __future__ import annotations
 
 import logging
+import logging.handlers
+import os
 import sys
 import time
 from typing import Optional
@@ -27,6 +29,18 @@ class _ZuluFormatter(logging.Formatter):
 
 
 _FORMAT = "%(asctime)s [%(levelname)s] [%(module_label)s] %(message)s"
+
+
+class _SafeFormatter(_ZuluFormatter):
+    """Tracebacks as file:line only. The message of a foreign exception and the
+    source lines around it can quote the document being read."""
+
+    def formatException(self, ei) -> str:
+        from docanon.security.redact import safe_traceback
+        return safe_traceback(ei[1]) if ei and ei[1] else ""
+
+    def formatStack(self, stack_info) -> str:
+        return ""
 
 
 class _ModuleLabelAdapter(logging.LoggerAdapter):
@@ -52,9 +66,13 @@ def _configure_root() -> None:
     for h in list(root.handlers):
         root.removeHandler(h)
 
-    fmt = _ZuluFormatter(_FORMAT)
+    fmt = _SafeFormatter(_FORMAT)
 
-    file_h = logging.FileHandler(LOG_FILE, encoding="utf-8")
+    file_h = logging.handlers.RotatingFileHandler(LOG_FILE, encoding="utf-8", maxBytes=5_000_000, backupCount=3)
+    try:
+        os.chmod(LOG_FILE, 0o600)
+    except OSError:
+        pass
     file_h.setFormatter(fmt)
     root.addHandler(file_h)
 

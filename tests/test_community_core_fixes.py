@@ -51,10 +51,13 @@ def _session(name: str, data: bytes, result: dict, flagged=(), sid="ab12cd34"):
 
 def _scrub(sess):
     from app import pipeline
+    # These sessions skip detection, which would have flagged the allergy column.
+    sess.accepted.append(("MEDICAL", "peanuts"))
     pipeline.confirm_and_scrub(sess)
     assert sess.error is None, sess.error
-    assert sess.verify_result and sess.verify_result["passed"], sess.verify_result
-    return sess.output_path, json.loads(sess.key_path.read_text())
+    assert sess.verify_result and sess.verify_result["passed"], sess.findings
+    from app.key_files import load_key_file
+    return sess.output_path, load_key_file(sess.key_path)
 
 
 def _restore(out_path, key: dict, name: str):
@@ -144,7 +147,7 @@ def test_a_scrub_failure_after_the_commit_says_the_ids_are_safe(monkeypatch):
         raise RuntimeError("disk full")
     monkeypatch.setattr(pipeline, "scrub_xlsx", boom)
     pipeline.confirm_and_scrub(sess)
-    assert sess.error.startswith("scrub failed: disk full")
+    assert sess.error.startswith("scrub failed: internal error (RuntimeError)")   # never the raw message
     assert "Family Graph already saved" in sess.error and "same ids" in sess.error
     assert not sess.upload_path.exists(), "temp hygiene still holds"
 
@@ -179,7 +182,7 @@ def test_exact_restore_survives_a_renamed_download(rename):
     res = _restore(out, key, name)
     assert list(csv.reader(res.output_path.read_text(encoding="utf-8").splitlines())) == ROSTER
     assert "FAMILY_ID" not in res.output_path.read_text(encoding="utf-8")
-    assert res.output_path.name.startswith(("roster_restored", "renamed_restored", "my_roster_restored"))
+    assert res.download_name.startswith(("doc_restored", "renamed_restored", "my_roster_restored"))
 
 
 def test_exact_restore_picks_the_key_whose_cells_are_in_the_file():
@@ -372,7 +375,9 @@ def _formula_roster() -> bytes:
     return out.getvalue()
 
 
-def test_a_formula_name_cell_is_reported_and_left_out_of_the_key():
+def test_a_formula_name_cell_gets_its_community_id():
+    """Outputs hold values only now, so a name built by a formula is an ordinary
+    cell: rewritten, recorded, and restored."""
     from app.extractors import extract
     from app.config import UPLOADS_DIR
     probe = UPLOADS_DIR / "probe.xlsx"
@@ -386,10 +391,9 @@ def test_a_formula_name_cell_is_reported_and_left_out_of_the_key():
                               "action": "new", "community_id": SMITHS}}]}]}
     sess = _session("formula.xlsx", _formula_roster(), result, flagged=("Emma", "Smith"))
     out, key = _scrub(sess)
-    assert _grid(out)[1][0] == '=B2&" "&C2', "the formula is left alone"
-    assert key["identity_cells"] == [], "no rewrite happened, so none is recorded"
-    steps = [s["step"] for s in sess.scrub_steps if s["status"] == "err"]
-    assert any("1 roster cell" in s for s in steps), sess.scrub_steps
+    assert _grid(out)[1][0] == f"[{EMMA}]"
+    assert [c["original"] for c in key["identity_cells"]] == ["Emma Smith"]
+    assert _grid(_restore(out, key, out.name).output_path)[1][0] == "Emma Smith"
 
 
 # ---------------------------------------------------------------------------

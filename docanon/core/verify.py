@@ -28,6 +28,10 @@ from .detect import _COMMON, _WORDS, _METRIC, _names, detect, tables
 from .ir import Document
 from .tokens import TOKEN_RE
 
+# A number these words introduce identifies a transaction, not a person.
+_BUSINESS_NO = re.compile(r"(?i)\b(?:invoice|order|purchase order|po|quote|tracking|serial|part|model|sku|upc|isbn|version|build)"
+                          r"(?:\s*(?:no\.?|num(?:ber)?|id|[#:.]))*\s*$")
+
 BLOCKED, REVIEW, READY = "BLOCKED", "REVIEW REQUIRED", "READY FOR APPROVED AI"
 
 _PARTS = {
@@ -96,19 +100,31 @@ def verify(data: bytes, target: str, *, originals: dict[str, str], allowed_value
     """`originals`: value -> type, everything replaced in this case.
     `allowed_values`: replacement strings that are not tokens (a birth year).
     `accepted`: (type, normal form) pairs a reviewer or the policy cleared."""
+    issues, inner = check_container(data, target)
+    doc = reopen(data, target, limits)
+    return issues + scan(doc, inner, originals=originals, allowed_values=allowed_values, accepted=accepted), doc
+
+
+def reopen(data: bytes, target: str, limits=None) -> Document:
     from ..formats.limits import Limits
     from ..formats.read import read
-
-    issues, inner = check_container(data, target)
     with tempfile.TemporaryDirectory(prefix="docanon-verify-") as td:
         p = Path(td) / f"o.{'txt' if target == 'json' else target}"
         p.write_bytes(data)
-        doc = read(p, limits=limits or Limits())
+        return read(p, limits=limits or Limits())
+
+
+def scan(doc: Document, inner: str = "", *, originals: dict[str, str], allowed_values: set[str] = frozenset(),
+         accepted: set[tuple[str, str]] = frozenset(), accepted_types: set[str] = frozenset()) -> list[Issue]:
+    """Known originals, fresh detection and leftovers on re-read content.
+    `accepted_types`: types the operator chose not to mask at all."""
+    issues: list[Issue] = []
     visible = doc.text()
     ok_norm = {n for _, n in accepted}
 
     # 2. known originals
     hay = " " + _flat(_strip_tokens(visible + "\n" + inner)) + " "
+    exact_hay = _strip_tokens(visible + "\n" + inner)
     raw_hay = nz.fold(_strip_tokens(visible + "\n" + inner))[0]
     digits = re.sub(r"(?<=\d)[ ().\-/]{1,2}(?=\d)", "", raw_hay)
     for value, tag in originals.items():
@@ -123,15 +139,18 @@ def verify(data: bytes, target: str, *, originals: dict[str, str], allowed_value
         # those at the exact place they were replaced.
         if not hit and len(f) >= 4 and not (f.isdigit() and len(f) < 5):
             hit = f" {f} " in hay
-        if hit:
+        if hit and not re.search(r"[A-Za-z]", f) or re.search(rf"(?<!\w){re.escape(value)}(?!\w)", exact_hay) and len(f) >= 4:
             issues.append(issue("block", "residue", tag, "", value, "a replaced value is still in the output"))
+        elif hit:
+            # Only in another spelling: "Grace" was masked, "the grace of" was not.
+            issues.append(issue("review", "residue", tag, "", value, "a replaced value is still there in another spelling"))
 
     # 3. fresh detection
     seen = set()
     claimed: dict[str, list[tuple[int, int]]] = {}
     for f in detect(doc):
         claimed.setdefault(f.loc, []).append((f.start, f.end))
-        if f.text.strip() in allowed_values or (f.type, f.norm) in accepted or f.norm in ok_norm:
+        if f.type in accepted_types or f.text.strip() in allowed_values or (f.type, f.norm) in accepted or f.norm in ok_norm:
             continue
         k = (f.type, f.norm)
         if k in seen:
@@ -154,9 +173,11 @@ def verify(data: bytes, target: str, *, originals: dict[str, str], allowed_value
         if b.kind == "cell" and (sec, b.table, b.col) in metric:
             continue
         for m in re.finditer(r"(?<![\w.,$€£-])(?:0\d{4,}|\d{9,})(?![\w%]|[.,]\d)", text):
+            if _BUSINESS_NO.search(text[max(0, m.start() - 40):m.start()]):
+                continue                                   # "Invoice 5124403981"
             if free(*m.span()) and b.vtype != "d":
                 _leftover(issues, seen, accepted, ok_norm, "ID", b.loc, m.group(), "a long number that could be an identifier")
-    return issues, doc
+    return [i for i in issues if i.kind == "residue" or i.type not in accepted_types]
 
 
 def _leftover(issues, seen, accepted, ok_norm, tag, loc, text, why):

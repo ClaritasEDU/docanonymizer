@@ -15,13 +15,14 @@ Routes:
   DEL  /api/github/<id>               - delete connection
   POST /api/github/<id>/test          - test PAT/repo access
   POST /api/github/push               - push a session output
+        (the four /api/github routes exist only with DOCANON_DEV_GITHUB_EXPORT=1)
 
   POST /api/anonymize/upload          - multipart upload, kicks off detection
   GET  /api/anonymize/<sid>/status    - poll detection progress + preview data
   POST /api/anonymize/<sid>/confirm   - confirm preview, run scrub + verify
   GET  /api/anonymize/<sid>/results   - get final results / verification status
   GET  /api/anonymize/<sid>/download/file  - download scrubbed file
-  GET  /api/anonymize/<sid>/download/key   - download key.json
+  POST /api/anonymize/<sid>/resolve        - answer findings {items:[{id, action, reason}]}
   POST /api/anonymize/<sid>/cancel    - discard session, delete upload
   GET  /api/anonymize/<sid>/community - community-id review items (rosters)
   POST /api/anonymize/<sid>/community/decide - {key, action, target?}
@@ -35,23 +36,37 @@ Routes:
 
   POST /api/unanonymize               - restore a file (AI output or anonymized file)
   POST /api/unanonymize/text          - restore pasted text (AI output)
-  GET  /api/unanonymize/download/<n>  - download restored file
+  GET  /api/unanonymize/download/<id> - download restored file (by object id)
 
   GET  /api/keys                       - list keys for the unanonymize picker
   POST /api/keys/import                - copy an external key file into /keys
+  POST /api/keys/export                - {name, passphrase} -> encrypted export
+  POST /api/keys/migrate               - {consent: true} encrypt keys from older versions
+  POST /api/keys/delete-plaintext      - {confirm: true} delete their originals
+  GET  /api/vault                      - key source, locked?
+  POST /api/vault/unlock, /api/vault/lock
   GET  /api/log/tail                   - tail the log file (last N lines)
+
+Every route except /open (which takes the launch link) and /static needs the
+session cookie; every change also needs the CSRF header. See authgate.py.
 """
 
 from __future__ import annotations
 
+import io
 import json
+import secrets
 import threading
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
-from flask import Flask, abort, jsonify, render_template, request, send_file
+from flask import Flask, abort, jsonify, redirect, render_template, request, send_file
+from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
+
+from docanon.core.errors import DocAnonError, ReleaseBlocked, VaultError
+from docanon.security.redact import safe_error
 
 from . import community as community_mod
 from . import endpoints as endpoints_mod
@@ -59,18 +74,21 @@ from . import familygraph
 from . import github_mgr
 from . import pipeline
 from . import unanonymize as unan
+from . import vaultkeeper
+from .authgate import COOKIE, HEADER, Gate
 from .config import (
-    KEYS_DIR,
+    DEV_GITHUB_EXPORT,
     LOG_FILE,
     MAX_UPLOAD_BYTES,
-    OUTPUT_DIR,
     PORT,
+    RESTORED_DIR,
     STATIC_DIR,
     TEMPLATES_DIR,
     UPLOADS_DIR,
 )
 from .extractors import OUTPUT_NOTES, SUPPORTED, libreoffice_available
-from .key_files import import_key_file, list_recent, load_key_file, saved_key_path
+from .key_files import (delete_plaintext_backups, export_key_file, import_key_file, list_recent, load_key_file,
+                        migrate, plaintext_backups, read_external_key, saved_key_path)
 from .logging_setup import get_logger
 from .mapper import TAG_ORDER, VALID_TAGS
 from .replacer import LiteralReplacer
@@ -87,6 +105,8 @@ def create_app() -> Flask:
         static_url_path="/static",
     )
     app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
+    gate = app.extensions["docanon_gate"] = Gate()
+    restored: dict[str, tuple[Path, str]] = {}      # object id -> (file, download name)
 
     endpoints_mod.ensure_initialized()
     pipeline.purge_stale_uploads()
@@ -100,17 +120,69 @@ def create_app() -> Flask:
     # browser origin headers must come from this app's own page. A request
     # with none of them is not from a browser page (curl, tests).
     # -----------------------------------------------------------------------
+    @app.after_request
+    def private_headers(resp):
+        # Nothing here belongs in a cache, a frame, or another site's hands.
+        if not request.path.startswith("/static/"):
+            resp.headers["Cache-Control"] = "no-store"
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        resp.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+        return resp
+
+    @app.errorhandler(DocAnonError)
+    def known_problem(exc):
+        code = {"vault_locked": 423, "not_found": 404, "not_approved": 403, "missing": 404, "digest_mismatch": 409}.get(exc.code, 400)
+        log.warning("%s %s refused: %s", request.method, request.url_rule, exc.code)
+        return jsonify({"error": str(exc), "code": exc.code}), code
+
+    @app.errorhandler(Exception)
+    def unexpected(exc):
+        if isinstance(exc, HTTPException):
+            return exc
+        log.exception("%s %s failed: %s", request.method, request.url_rule, safe_error(exc))
+        return jsonify({"error": safe_error(exc), "code": "internal_error"}), 500
+
+    @app.get("/open")
+    def open_link():
+        """The launch link from the terminal. Sets the session cookie."""
+        cookie = gate.enter(request.args.get("t", ""))
+        if cookie is None:
+            log.warning("launch link refused")
+            return _closed_page(), 403
+        resp = redirect("/")
+        resp.set_cookie(COOKIE, cookie, httponly=True, samesite="Strict", path="/")
+        log.info("session opened")
+        return resp
+
     @app.before_request
     def same_origin_only():
         if _host_name(request.host) not in _LOCAL_HOSTS:
             log.warning("request refused: foreign Host header on %s %s", request.method, request.path)
             return jsonify({"error": "this app only answers on 127.0.0.1 / localhost"}), 403
+        if request.path == "/open" or request.path.startswith("/static/"):
+            return None
+        cookie = request.cookies.get(COOKIE)
+        if gate.csrf(cookie) is None:
+            if request.path == "/":
+                return _closed_page(), 401
+            return jsonify({"error": "open the link shown in the terminal first", "code": "no_session"}), 401
+        if request.path not in _BACKGROUND and not request.path.endswith("/status"):
+            gate.touch(cookie)
         if request.method in ("GET", "HEAD", "OPTIONS"):
             return None
         why = _cross_site_reason(request)
         if why:
             log.warning("request refused: cross-site %s %s (%s)", request.method, request.path, why)
             return jsonify({"error": "cross-site request refused"}), 403
+        if not gate.csrf_ok(cookie, request.headers.get(HEADER)):
+            log.warning("request refused: missing or wrong CSRF token on %s %s", request.method, request.path)
+            return jsonify({"error": "reload the page and try again", "code": "csrf"}), 403
         return None
 
     # -----------------------------------------------------------------------
@@ -124,6 +196,8 @@ def create_app() -> Flask:
             output_notes=OUTPUT_NOTES,
             valid_tags=TAG_ORDER,
             libreoffice=libreoffice_available(),
+            csrf=gate.csrf(request.cookies.get(COOKIE)),
+            github=DEV_GITHUB_EXPORT,
         )
 
     # -----------------------------------------------------------------------
@@ -184,56 +258,61 @@ def create_app() -> Flask:
         return jsonify({"local": endpoints_mod.is_local_url(url)})
 
     # -----------------------------------------------------------------------
-    # GitHub manager
+    # GitHub manager - development with synthetic data only (SEC-09). In a
+    # normal start these routes do not exist.
     # -----------------------------------------------------------------------
-    @app.get("/api/github")
-    def gh_list():
-        return jsonify({"connections": github_mgr.list_connections()})
+    if DEV_GITHUB_EXPORT:
+        log.warning("GitHub export is ON (development). Git history is permanent - synthetic data only.")
 
-    @app.post("/api/github")
-    def gh_save():
-        payload = request.get_json(force=True, silent=True) or {}
-        try:
-            saved = github_mgr.add_or_update(payload)
-        except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
-        return jsonify({"connection": saved})
+        @app.get("/api/github")
+        def gh_list():
+            return jsonify({"connections": github_mgr.list_connections()})
 
-    @app.delete("/api/github/<cid>")
-    def gh_delete(cid: str):
-        ok = github_mgr.delete(cid)
-        return ("", 204) if ok else (jsonify({"error": "not found"}), 404)
+        @app.post("/api/github")
+        def gh_save():
+            payload = request.get_json(force=True, silent=True) or {}
+            try:
+                saved = github_mgr.add_or_update(payload)
+            except ValueError as exc:
+                return jsonify({"error": str(exc)}), 400
+            return jsonify({"connection": saved})
 
-    @app.post("/api/github/<cid>/test")
-    def gh_test(cid: str):
-        conn = github_mgr.get(cid)
-        if not conn:
-            return jsonify({"error": "not found"}), 404
-        return jsonify(github_mgr.test_connection(conn))
+        @app.delete("/api/github/<cid>")
+        def gh_delete(cid: str):
+            ok = github_mgr.delete(cid)
+            return ("", 204) if ok else (jsonify({"error": "not found"}), 404)
 
-    @app.post("/api/github/push")
-    def gh_push():
-        payload = request.get_json(force=True, silent=True) or {}
-        sid = payload.get("session_id")
-        cid = payload.get("connection_id")
-        sess = pipeline.get_session(sid) if sid else None
-        if not sess or not sess.output_path:
-            return jsonify({"error": "session not found or has no output"}), 404
-        if not sess.verify_result or not sess.verify_result.get("passed"):
-            return jsonify({"error": "verification not passed - push blocked"}), 400
-        conn = github_mgr.get(cid) if cid else None
-        if not conn:
-            return jsonify({"error": "github connection not found"}), 404
-        result = github_mgr.push_file(
-            conn,
-            sess.output_path,
-            dest_path=payload.get("path"),
-            branch=payload.get("branch"),
-            commit_message=payload.get("commit_message"),
-        )
-        if result.get("status") != "ok":
-            return jsonify(result), 502
-        return jsonify(result)
+        @app.post("/api/github/<cid>/test")
+        def gh_test(cid: str):
+            conn = github_mgr.get(cid)
+            if not conn:
+                return jsonify({"error": "not found"}), 404
+            return jsonify(github_mgr.test_connection(conn))
+
+        @app.post("/api/github/push")
+        def gh_push():
+            payload = request.get_json(force=True, silent=True) or {}
+            sid = payload.get("session_id")
+            cid = payload.get("connection_id")
+            sess = pipeline.get_session(sid) if sid else None
+            if not sess:
+                return jsonify({"error": "session not found or has no output"}), 404
+            pipeline.released_bytes(sess)
+            if payload.get("synthetic") is not True:
+                return jsonify({"error": "confirm that this file holds synthetic data only"}), 400
+            conn = github_mgr.get(cid) if cid else None
+            if not conn:
+                return jsonify({"error": "github connection not found"}), 404
+            result = github_mgr.push_file(
+                conn,
+                sess.output_path,
+                dest_path=payload.get("path"),
+                branch=payload.get("branch"),
+                commit_message=payload.get("commit_message"),
+            )
+            if result.get("status") != "ok":
+                return jsonify(result), 502
+            return jsonify(result)
 
     # -----------------------------------------------------------------------
     # Anonymize pipeline
@@ -277,27 +356,17 @@ def create_app() -> Flask:
             else:
                 custom_terms.append(("PERSON", s))
 
-        # Save upload to /uploads with a session-prefixed name.
-        sid_holder: dict = {}
-        upload_path = UPLOADS_DIR / safe
-        # If the user uploads two files in a row with the same name, suffix.
-        if upload_path.exists():
-            stem = upload_path.stem
-            ext = upload_path.suffix
-            i = 1
-            while upload_path.exists():
-                upload_path = UPLOADS_DIR / f"{stem}_{i}{ext}"
-                i += 1
+        # Random name on disk: the original can name a person or a case.
+        upload_path = UPLOADS_DIR / f"{secrets.token_hex(16)}.{suffix}"
         f.save(upload_path)
+        upload_path.chmod(0o600)
         # Read the size now: the worker may finish (or fail and delete the
         # upload) before this request builds its response.
         upload_size = upload_path.stat().st_size
-        log.info("upload received: name=%s size=%d type=%s",
-                 upload_path.name, upload_size, suffix)
+        log.info("upload received: size=%d type=%s", upload_size, suffix)
 
         sess = pipeline.new_session(upload_path, safe, allowed, endpoint=endpoint,
                                     custom_terms=custom_terms)
-        sid_holder["sid"] = sess.id
 
         # Run extract + detect in a worker so the HTTP call returns immediately.
         threading.Thread(
@@ -392,6 +461,13 @@ def create_app() -> Flask:
                 if open_items:
                     return jsonify({"error": f"{len(open_items)} person/household decision(s) still needed",
                                     "community": _cview(sess, own_lock=True)}), 409
+                if payload.get("approve_family_graph_write") is not True:
+                    # Matching is a dry run. Writing people and households is a
+                    # separate yes, on every file and on every resend (SEC-08).
+                    return jsonify({"error": "This writes people and households to Family Graph. "
+                                             "Approve the write, or continue without community ids.",
+                                    "code": "write_approval_needed",
+                                    "community": _cview(sess, own_lock=True)}), 409
                 try:
                     ok = community_mod.commit_for_session(sess)
                 except familygraph.FamilyGraphError as exc:
@@ -427,17 +503,43 @@ def create_app() -> Flask:
             "community_busy": _busy(sess),
             "scrub_steps": sess.scrub_steps,
             "verify_result": sess.verify_result,
+            "findings": sess.findings,
+            "reasons": pipeline.REASONS,
+            "dispositions": sess.dispositions,
+            "coverage": sess.coverage,
             "formula_warnings": sess.formula_warnings,
             "output_filename": sess.output_path.name if sess.output_path else None,
             "key_filename": sess.key_path.name if sess.key_path else None,
-            "counts": sess.registry.counts_per_type() if sess.registry else {},
+            "counts": sess.registry.counts_per_type() if sess.registry else sess.counts,
             "totals": {
-                "entities": sess.registry.total_entities() if sess.registry else 0,
-                "replacements": sess.registry.total_replacements() if sess.registry else 0,
-            },
+                "entities": sess.registry.total_entities(),
+                "replacements": sess.registry.total_replacements(),
+            } if sess.registry else (sess.totals or {"entities": 0, "replacements": 0}),
             "community": _community_results(sess),
             "error": sess.error,
         })
+
+    @app.post("/api/anonymize/<sid>/resolve")
+    def anon_resolve(sid: str):
+        """Answer findings, then write and check the file again."""
+        sess = pipeline.get_session(sid)
+        if not sess:
+            return jsonify({"error": "session not found"}), 404
+        items = (request.get_json(silent=True) or {}).get("items")
+        if not isinstance(items, list) or not items:
+            return jsonify({"error": "nothing to answer"}), 400
+        with sess.lock:
+            if not sess.findings:
+                return jsonify({"error": "there is nothing to answer for this file"}), 409
+            try:
+                pipeline.resolve_findings(sess, items)
+            except ValueError as exc:
+                return jsonify({"error": str(exc)}), 400
+            pipeline.touch(sess)
+            sess.verify_result = None
+            sess.scrub_steps, sess.findings = [], []
+        threading.Thread(target=pipeline.rescrub, args=(sess,), daemon=True).start()
+        return jsonify({"session_id": sid, "started": True})
 
     # -----------------------------------------------------------------------
     # Community identifiers (Family Graph) - review items for a session
@@ -560,15 +662,13 @@ def create_app() -> Flask:
     @app.get("/api/anonymize/<sid>/download/file")
     def anon_dl_file(sid: str):
         sess = pipeline.get_session(sid)
-        if not sess or not sess.output_path:
+        if not sess:
             abort(404)
-        # Verification gate first: a quarantined (deleted) failed output still
-        # reads as "blocked", not "not found".
-        if not sess.verify_result or not sess.verify_result.get("passed"):
-            abort(403)
-        if not sess.output_path.exists():
-            abort(404)
-        return send_file(sess.output_path, as_attachment=True)
+        try:
+            data = pipeline.released_bytes(sess)
+        except ReleaseBlocked as exc:
+            return known_problem(exc)
+        return send_file(io.BytesIO(data), as_attachment=True, download_name=sess.output_path.name)
 
     @app.get("/api/anonymize/<sid>/text")
     def anon_text(sid: str):
@@ -578,32 +678,17 @@ def create_app() -> Flask:
         the post-scrub verification pass succeeds (PRD 5.10).
         """
         sess = pipeline.get_session(sid)
-        if not sess or not sess.output_path:
-            abort(404)
-        if not sess.verify_result or not sess.verify_result.get("passed"):
-            abort(403)
-        if not sess.output_path.exists():
+        if not sess:
             abort(404)
         try:
             text = pipeline.anonymized_text(sess)
-        except RuntimeError as exc:
-            return jsonify({"error": str(exc)}), 409
+        except ReleaseBlocked as exc:
+            return known_problem(exc)
         return jsonify({
             "text": text,
             "char_count": len(text),
             "filename": sess.output_path.name,
         })
-
-    @app.get("/api/anonymize/<sid>/download/key")
-    def anon_dl_key(sid: str):
-        sess = pipeline.get_session(sid)
-        if not sess or not sess.key_path:
-            abort(404)
-        if not sess.verify_result or not sess.verify_result.get("passed"):
-            abort(403)
-        if not sess.key_path.exists():
-            abort(404)
-        return send_file(sess.key_path, as_attachment=True)
 
     @app.post("/api/anonymize/<sid>/cancel")
     def anon_cancel(sid: str):
@@ -613,16 +698,13 @@ def create_app() -> Flask:
     # -----------------------------------------------------------------------
     # Unanonymize
     # -----------------------------------------------------------------------
-    def _unique_upload(name: str) -> Path:
-        path = UPLOADS_DIR / name
-        stem, ext = path.stem, path.suffix
-        i = 1
-        while path.exists():
-            path = UPLOADS_DIR / f"{stem}_{i}{ext}"
-            i += 1
+    def _private_upload(storage, suffix: str) -> Path:
+        path = UPLOADS_DIR / f"{secrets.token_hex(16)}.{suffix}"
+        storage.save(path)
+        path.chmod(0o600)
         return path
 
-    def _selected_keys(names, extra: Optional[tuple[str, dict]] = None) -> KeyIndex:
+    def _selected_keys(names, extra: Optional[tuple[str, dict]] = None, approve_multiple=False) -> KeyIndex:
         """Build the restore index from saved key names (+ an uploaded key)."""
         if isinstance(names, str):
             try:
@@ -641,6 +723,11 @@ def create_app() -> Flask:
             pairs.append(extra)
         if not pairs:
             raise ValueError("select at least one key")
+        if len(pairs) > 1 and not approve_multiple:
+            # Least privilege: one file's names at a time, unless the operator
+            # says this answer really draws on several files.
+            raise ValueError(f"{len(pairs)} keys are selected. Confirm that this answer uses more than one "
+                             "file, or select only the key it came from.")
         return build_index(pairs)
 
     @app.post("/api/unanonymize")
@@ -657,31 +744,31 @@ def create_app() -> Flask:
         if suffix not in SUPPORTED:
             return jsonify({"error": f"unsupported file type: .{suffix}"}), 400
 
-        upload_path = _unique_upload(safe_in)
-        in_f.save(upload_path)
+        upload_path = _private_upload(in_f, suffix)
         key_path: Optional[Path] = None
         in_k = request.files.get("key")
         if in_k is not None and in_k.filename:
-            key_path = _unique_upload(secure_filename(in_k.filename) or "key.json")
-            in_k.save(key_path)
+            key_path = _private_upload(in_k, "json")
 
         try:
             extra = None
             if key_path is not None:
-                extra = (key_path.name, load_key_file(key_path))
-            index = _selected_keys(request.form.get("keys", ""), extra)
-            log.info("unanonymize start: file=%s keys=%d ids=%d",
-                     upload_path.name, len(index.key_names), index.size)
+                extra = ("uploaded key", read_external_key(key_path, request.form.get("passphrase", "")))
+            index = _selected_keys(request.form.get("keys", ""), extra, request.form.get("approve_multiple") == "true")
+            log.info("unanonymize start: type=%s keys=%d ids=%d",
+                     suffix, len(index.key_names), index.size)
             result = unan.restore_file(upload_path, index, display_name=safe_in)
         except KeyConflictError as exc:
             log.error("unanonymize refused: key conflict")
             return jsonify({"error": str(exc)}), 409
         except ValueError as exc:
-            log.error("unanonymize failed: %s", exc)
-            return jsonify({"error": str(exc)}), 400
+            log.error("unanonymize failed: %s", safe_error(exc))
+            return jsonify({"error": _own_words(exc)}), 400
+        except DocAnonError:
+            raise
         except Exception as exc:
             log.exception("unanonymize failed: %s", type(exc).__name__)
-            return jsonify({"error": str(exc)}), 500
+            return jsonify({"error": safe_error(exc)}), 500
         finally:
             for tmp in (upload_path, key_path):
                 try:
@@ -690,10 +777,12 @@ def create_app() -> Flask:
                 except OSError:
                     pass
 
-        out_path = result.output_path
+        rid = secrets.token_hex(16)
+        restored[rid] = (result.output_path, result.download_name)
         return jsonify({
-            "output_filename": out_path.name,
-            "download_url": f"/api/unanonymize/download/{out_path.name}",
+            "output_filename": result.output_path.name,
+            "download_name": result.download_name,
+            "download_url": f"/api/unanonymize/download/{rid}",
             "report": result.report.as_dict(),
             "text": result.text,
         })
@@ -709,50 +798,91 @@ def create_app() -> Flask:
             log.warning("text restore refused: empty input")
             return jsonify({"error": "paste some text to restore"}), 400
         try:
-            index = _selected_keys(payload.get("keys") or [])
+            index = _selected_keys(payload.get("keys") or [], approve_multiple=payload.get("approve_multiple") is True)
             restored, report = restore_text(text, index)
         except KeyConflictError as exc:
             log.error("text restore refused: key conflict")
             return jsonify({"error": str(exc)}), 409
         except ValueError as exc:
-            log.warning("text restore refused: %s", exc)
-            return jsonify({"error": str(exc)}), 400
+            log.warning("text restore refused: %s", safe_error(exc))
+            return jsonify({"error": _own_words(exc)}), 400
         return jsonify({"text": restored, "report": report.as_dict()})
 
-    @app.get("/api/unanonymize/download/<name>")
-    def unanon_download(name: str):
-        safe = secure_filename(name)
-        target = OUTPUT_DIR / safe
-        if not target.exists() or OUTPUT_DIR not in target.parents:
+    @app.get("/api/unanonymize/download/<rid>")
+    def unanon_download(rid: str):
+        # An id this process handed out, never a file name.
+        path, name = restored.get(rid, (None, ""))
+        if path is None or path.parent != RESTORED_DIR or not path.is_file():
             abort(404)
-        return send_file(target, as_attachment=True)
+        return send_file(path, as_attachment=True, download_name=name)
 
     # -----------------------------------------------------------------------
     # Keys + log tail
     # -----------------------------------------------------------------------
     @app.get("/api/keys")
     def keys_index():
-        return jsonify({"keys": list_recent()})
+        if vaultkeeper.status()["locked"]:
+            return jsonify({"keys": [], "locked": True, "plaintext_backups": len(plaintext_backups())})
+        return jsonify({"keys": list_recent(), "plaintext_backups": len(plaintext_backups())})
+
+    @app.post("/api/keys/export")
+    def keys_export():
+        p = request.get_json(silent=True) or {}
+        try:
+            raw = export_key_file(str(p.get("name") or ""), str(p.get("passphrase") or ""))
+        except ValueError as exc:
+            return jsonify({"error": _own_words(exc)}), 400
+        return send_file(io.BytesIO(raw), as_attachment=True, download_name="key-export.docanon.json",
+                         mimetype="application/json")
+
+    @app.post("/api/keys/migrate")
+    def keys_migrate():
+        if (request.get_json(silent=True) or {}).get("consent") is not True:
+            return jsonify({"error": "say yes to encrypting the old keys first"}), 400
+        return jsonify(migrate(True))
+
+    @app.post("/api/keys/delete-plaintext")
+    def keys_delete_plaintext():
+        if (request.get_json(silent=True) or {}).get("confirm") is not True:
+            return jsonify({"error": "confirm that the originals may be deleted"}), 400
+        return jsonify({"deleted": delete_plaintext_backups(True)})
+
+    @app.get("/api/vault")
+    def vault_status():
+        return jsonify(vaultkeeper.status())
+
+    @app.post("/api/vault/unlock")
+    def vault_unlock():
+        vaultkeeper.unlock(str((request.get_json(silent=True) or {}).get("passphrase") or ""))
+        return jsonify(vaultkeeper.status())
+
+    @app.post("/api/vault/lock")
+    def vault_lock():
+        """Locks the vault and ends every browser session. The way back in is
+        the launch link (and the passphrase, when one is set)."""
+        vaultkeeper.lock()
+        restored.clear()
+        gate.close_all()
+        return jsonify({"locked": True})
 
     @app.post("/api/keys/import")
     def keys_import():
         in_k = request.files.get("key")
         if in_k is None or not in_k.filename:
             return jsonify({"error": "no key file"}), 400
-        tmp = _unique_upload(secure_filename(in_k.filename) or "key.json")
-        in_k.save(tmp)
+        tmp = _private_upload(in_k, "json")
         try:
-            dest = import_key_file(tmp, in_k.filename)
-        except (ValueError, OSError) as exc:
+            dest = import_key_file(tmp, passphrase=request.form.get("passphrase", ""))
+        except (ValueError, OSError, VaultError) as exc:
             log.warning("key import refused: %s", type(exc).__name__)
-            return jsonify({"error": f"not a valid key file: {exc}"}), 400
+            return jsonify({"error": f"not a valid key file: {_own_words(exc)}"}), 400
         finally:
             tmp.unlink(missing_ok=True)
         return jsonify({"imported": dest.name})
 
     @app.get("/api/log/tail")
     def log_tail():
-        n = int(request.args.get("n", "100"))
+        n = request.args.get("n", 100, type=int) or 100
         n = max(1, min(n, 500))
         if not LOG_FILE.exists():
             return jsonify({"lines": []})
@@ -762,6 +892,25 @@ def create_app() -> Flask:
         return jsonify({"lines": [ln.rstrip("\n") for ln in tail]})
 
     return app
+
+
+# Polls the open page makes by itself: they do not keep a session alive.
+_BACKGROUND = {"/api/endpoints/health", "/api/health", "/api/log/tail"}
+
+
+def _own_words(exc: BaseException) -> str:
+    """ValueErrors raised in this app carry fixed sentences. A decoder error is
+    also a ValueError and quotes its input, so only the exact type passes."""
+    if isinstance(exc, DocAnonError) or type(exc) is ValueError:
+        return str(exc)
+    return "the file could not be read"
+
+
+def _closed_page() -> str:
+    return ("<!doctype html><meta charset=utf-8><title>Doc Anonymizer</title>"
+            "<body style='font-family:ui-monospace,Menlo,monospace;background:#0a0a0a;color:#e8e8e8;padding:48px'>"
+            "<p>This page is locked.</p><p>Open the link shown in the terminal where Doc Anonymizer was started. "
+            "It changes every time the app starts.</p>")
 
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -869,16 +1018,10 @@ def _preview_payload(sess) -> dict:
 def _log_startup() -> None:
     eps = endpoints_mod.list_endpoints()
     active = endpoints_mod.get_active() or {}
-    gh_count = len(github_mgr.list_connections())
+    gh_count = len(github_mgr.list_connections()) if DEV_GITHUB_EXPORT else 0
     fg = familygraph.redacted()
     log.info(
         "startup: port=%d endpoints=%d active=%s github_connections=%d familygraph=%s",
         PORT, len(eps), active.get("id"), gh_count,
         "connected" if fg["configured"] else "off",
     )
-
-
-# Convenience entrypoint (`python -m app.server`). Not built at import time -
-# run.py creates the app, and a second instance here doubled startup logging.
-if __name__ == "__main__":
-    create_app().run(host="127.0.0.1", port=PORT, debug=False)

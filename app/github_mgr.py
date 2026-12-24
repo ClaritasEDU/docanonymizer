@@ -19,6 +19,8 @@ from typing import Optional
 import requests
 
 from .config import GITHUB_API_URL, GITHUB_FILE
+from docanon.security.files import write_private
+from docanon.security.redact import safe_error
 from .logging_setup import get_logger
 
 log = get_logger("github")
@@ -42,7 +44,7 @@ def _read() -> dict:
         with GITHUB_FILE.open("r", encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, json.JSONDecodeError) as exc:
-        log.error("github.json unreadable: %s", exc)
+        log.error("github.json unreadable: %s", safe_error(exc))
         return _empty_state()
     if not isinstance(data, dict) or "connections" not in data:
         return _empty_state()
@@ -51,10 +53,7 @@ def _read() -> dict:
 
 def _write(state: dict) -> None:
     with _LOCK:
-        tmp = GITHUB_FILE.with_suffix(".tmp")
-        with tmp.open("w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2)
-        tmp.replace(GITHUB_FILE)
+        write_private(GITHUB_FILE, json.dumps(state, indent=2).encode("utf-8"))   # holds PATs: 0600
 
 
 # ---------------------------------------------------------------------------

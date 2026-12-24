@@ -149,11 +149,13 @@ def test_anonymize_full_flow_with_mocked_llm():
         assert r2.status_code == 200
         # the response body should contain the placeholder
         assert b"[PERSON_" in r2.data
-        # key download
-        r3 = c.get(f"/api/anonymize/{sid}/download/key")
-        assert r3.status_code == 200
-        key = json.loads(r3.data)
-        assert "replacement_map" in key
+        # the plaintext key download is gone; a key leaves only sealed
+        assert c.get(f"/api/anonymize/{sid}/download/key").status_code == 404
+        assert c.post("/api/keys/export", json={"name": r["key_filename"], "passphrase": "short"}).status_code == 400
+        r3 = c.post("/api/keys/export", json={"name": r["key_filename"], "passphrase": "correct horse battery"})
+        assert r3.status_code == 200 and b"Jane Smith" not in r3.data
+        from app.vaultkeeper import import_sealed
+        assert "Jane Smith" in import_sealed(r3.data, "correct horse battery", "key")["replacement_map"]
 
 
 def test_unanonymize_via_api():
@@ -199,7 +201,15 @@ def test_log_tail_empty_safe():
     assert "lines" in r.get_json()
 
 
-def test_github_redacts_token():
+def test_github_is_absent_from_a_normal_start():
+    c = _client()
+    assert c.get("/api/github").status_code == 404
+    assert c.post("/api/github/push", json={}).status_code == 404
+    assert "GITHUB" not in c.get("/").data.decode()
+
+
+def test_github_redacts_token(monkeypatch):
+    monkeypatch.setenv("DOCANON_DEV_GITHUB_EXPORT", "1")
     c = _client()
     r = c.post("/api/github", json={
         "nickname": "demo",

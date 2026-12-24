@@ -18,9 +18,7 @@ Public surface:
 
 from __future__ import annotations
 
-import ipaddress
 import json
-import socket
 import threading
 import time
 import uuid
@@ -30,13 +28,18 @@ from urllib.parse import urlparse
 
 import requests
 
+from docanon.core.errors import DocAnonError, EgressDenied
+from docanon.security.netguard import LocalHTTP, check_origin
+
 from .config import (
     CHUNK_TOKENS,
     DEFAULT_ENDPOINT_STYLE,
     DEFAULT_ENDPOINT_URL,
     DEFAULT_MODEL,
     ENDPOINTS_FILE,
+    LAN_CA_FILE,
 )
+from docanon.security.redact import safe_error
 from .logging_setup import get_logger
 
 log = get_logger("endpoints")
@@ -74,7 +77,7 @@ def _read() -> dict:
         with ENDPOINTS_FILE.open("r", encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, json.JSONDecodeError) as exc:
-        log.error("endpoints.json unreadable, falling back to defaults: %s", exc)
+        log.error("endpoints.json unreadable, falling back to defaults: %s", safe_error(exc))
         return _empty_state()
     if not isinstance(data, dict) or "endpoints" not in data:
         return _empty_state()
@@ -140,11 +143,7 @@ def add_or_update(payload: dict) -> dict:
         "api_style": payload["api_style"],
         "model": payload["model"].strip(),
         "chunk_tokens": int(payload.get("chunk_tokens") or CHUNK_TOKENS),
-        "allow_nonlocal": bool(payload.get("allow_nonlocal")),
     }
-    if record["allow_nonlocal"]:
-        log.warning("NON-LOCAL endpoint saved: id=%s - document text will "
-                    "leave this machine when it is used", eid)
 
     found = False
     for i, ep in enumerate(state["endpoints"]):
@@ -196,43 +195,28 @@ def _validate_payload(p: dict) -> None:
     # Server-side locality guard (CODE_REVIEW H2). The browser warning alone
     # is not enforcement - anything that hits this API directly must make the
     # same explicit choice.
-    if not is_local_url(p["base_url"]) and not p.get("allow_nonlocal"):
-        raise ValueError(
-            "base_url is not a local address. This app only sends document "
-            "text to local LLM endpoints. To save a non-local endpoint anyway, "
-            "re-submit with allow_nonlocal=true - document text WILL leave "
-            "this machine."
-        )
+    # There is no override: an older client that still sends allow_nonlocal
+    # gets the same refusal.
+    try:
+        check_origin(p["base_url"])
+    except EgressDenied as exc:
+        raise ValueError(f"This app only sends document text to a local model: {exc}.") from None
+
+
+def client(endpoint: dict) -> LocalHTTP:
+    """The only way to talk to a model server. The address is checked again,
+    and pinned, on every request - a hand-edited settings file gets no pass."""
+    return LocalHTTP(endpoint.get("base_url") or "", ca_file=LAN_CA_FILE)
 
 
 def is_local_url(url: str) -> bool:
-    """True if `url` resolves to localhost, link-local, or an RFC1918 range."""
-    parsed = urlparse(url)
-    host = parsed.hostname or ""
-    if not host:
-        return False
-    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+    """True if document text may be sent to `url`: this machine, or a private
+    address over https. Link-local (cloud metadata) and 0.0.0.0 never are."""
+    try:
+        check_origin(url)
         return True
-    # Bare IP literal? Skip DNS.
-    try:
-        ip = ipaddress.ip_address(host)
-        return ip.is_loopback or ip.is_private or ip.is_link_local
-    except ValueError:
-        pass
-    # Hostname - resolve. Best effort; on failure, treat as non-local.
-    try:
-        addrs = socket.getaddrinfo(host, None)
-    except socket.gaierror:
+    except EgressDenied:
         return False
-    for fam, _, _, _, sockaddr in addrs:
-        ip_str = sockaddr[0]
-        try:
-            ip = ipaddress.ip_address(ip_str)
-        except ValueError:
-            continue
-        if not (ip.is_loopback or ip.is_private or ip.is_link_local):
-            return False
-    return True
 
 
 # ---------------------------------------------------------------------------
@@ -243,16 +227,15 @@ def health_check(endpoint: dict) -> dict:
     """Reach the endpoint and report status."""
     started = time.monotonic()
     style = endpoint.get("api_style")
-    base = endpoint.get("base_url", "").rstrip("/")
     if style == "ollama":
-        url = f"{base}/api/tags"
+        path = "/api/tags"
     elif style == "openai":
-        url = f"{base}/v1/models"
+        path = "/v1/models"
     else:
         return {"id": endpoint.get("id"), "status": "err", "error": "unknown api_style"}
 
     try:
-        resp = requests.get(url, timeout=_HEALTH_TIMEOUT)
+        resp = client(endpoint).request("GET", path, timeout=_HEALTH_TIMEOUT)
         elapsed = time.monotonic() - started
         if resp.status_code != 200:
             return {
@@ -269,7 +252,9 @@ def health_check(endpoint: dict) -> dict:
             "id": endpoint.get("id"), "status": "ok",
             "model_count": count, "elapsed_ms": int(elapsed * 1000),
         }
-    except requests.RequestException as exc:
+    except DocAnonError as exc:
+        return {"id": endpoint.get("id"), "status": "err", "error": str(exc)}
+    except (requests.RequestException, ValueError) as exc:
         return {"id": endpoint.get("id"), "status": "err", "error": type(exc).__name__}
 
 

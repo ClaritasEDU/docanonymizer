@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from . import ids
+from docanon.security.redact import safe_error
 from .logging_setup import get_logger
 
 log = get_logger("mapper")
@@ -57,6 +58,8 @@ class EntityRegistry:
     # Distinct amount-like values the model tagged FINANCIAL/ID and the
     # detector kept as original text (see detector.is_plain_amount).
     skipped_amounts: set[str] = field(default_factory=set)
+    # (tag, case-folded text) -> hex_id of the first spelling seen
+    _spellings: dict[tuple[str, str], str] = field(default_factory=dict)
 
     def _taken(self, candidate: str) -> bool:
         return candidate in self.entities or candidate in self.reserved
@@ -98,7 +101,11 @@ class EntityRegistry:
         self.replacements[text] = placeholder
         self.text_to_hex[text] = hex_id
 
-        target = self._resolve_link(linked_to)
+        # "AVA LEE" after "Ava Lee": its own ID (one ID, one exact original),
+        # but recorded as the same value in another spelling.
+        norm = (tag, " ".join(text.casefold().split()))
+        first = self._spellings.setdefault(norm, hex_id)
+        target = first if first != hex_id and first in self.entities else self._resolve_link(linked_to)
         if target and target != hex_id:
             self.links[hex_id] = target
         return placeholder
@@ -153,7 +160,7 @@ class EntityRegistry:
             try:
                 self.add(text, tag, link if isinstance(link, str) else None)
             except (ValueError, RuntimeError) as exc:
-                log.warning("skipped span: tag=%s reason=%s", tag, exc)
+                log.warning("skipped span: tag=%s reason=%s", tag, safe_error(exc))
 
     def drop_types(self, tags) -> int:
         """Remove every value whose placeholder carries one of `tags`."""

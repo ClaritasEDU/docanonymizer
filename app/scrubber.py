@@ -49,6 +49,7 @@ from typing import Optional, Union
 
 from . import ids
 from .extractors import ExtractResult
+from docanon.security.redact import safe_error
 from .logging_setup import get_logger
 from .replacer import Replacer, apply, as_replacer, is_short_number, splice, xml_escape
 
@@ -736,7 +737,7 @@ def _deep_scrub_zip(
                     if label:
                         layers_touched.add(label)
                 except Exception as exc:  # never let a malformed part take down the run
-                    log.warning("handler failed on %s: %s", info.filename, exc)
+                    log.warning("handler failed on %s: %s", info.filename, safe_error(exc))
 
             zout.writestr(info, data)
 

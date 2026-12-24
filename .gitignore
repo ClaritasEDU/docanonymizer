@@ -13,7 +13,13 @@ __pycache__/
 uploads/
 output/
 keys/
-anonymizer.log
+staging/
+restored/
+vault/
+anonymizer.log*
+*.docanon.json
+.env.*
+!.env.example
 endpoints.json
 github.json
 familygraph.json

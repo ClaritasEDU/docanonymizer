@@ -190,19 +190,17 @@ def test_verifier_flags_residual_pii(tmp_path):
     assert "PERSON" in result.map_match_types
 
 
-def test_verifier_regex_net_warns_without_blocking(tmp_path):
-    """CODE_REVIEW C1: generic pattern hits are warnings, not hard failures.
-
-    The regexes can't tell a missed email from any address-shaped string, so
-    they surface for operator review instead of dead-ending the run.
-    """
+def test_a_leftover_email_needs_an_answer_before_release(tmp_path):
+    """SEC-02: a shape hit used to be a warning beside a released file. Now it
+    blocks, and the operator's own decision is what unblocks it."""
     from app.verifier import verify_output
 
     out = tmp_path / "leaky.txt"
     out.write_text("contact rogue@external.com")  # no map entry
     result = verify_output(out, {})
-    assert result.passed is True
-    assert "EMAIL" in result.regex_match_types  # surfaced as a warning
+    assert result.passed is False and result.state == "REVIEW REQUIRED"
+    assert "EMAIL" in result.regex_match_types
+    assert verify_output(out, {}, accepted=[("EMAIL", "rogue@external.com")]).passed is True
 
 
 def test_verifier_no_false_positive_block_on_clean_doc(tmp_path):

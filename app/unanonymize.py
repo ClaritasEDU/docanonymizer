@@ -10,50 +10,82 @@ After writing, the output is re-extracted and scanned again. Any identifier
 that the keys could resolve but that is still present is counted as
 `residual` in the report, so a partial restore is never silent.
 
-Output filename: `{input_name}_restored.{ext}` (an `_anon_<session>` suffix
-from our own anonymized files is dropped, so `donors_anon_ab12cd34.xlsx`
-restores to `donors_restored.xlsx`). The filename is cosmetic: the exact
+Restored files go to /restored under a random name and expire after a day. The
+download is offered as `{input_name}_restored.{ext}`. The input filename is cosmetic: the exact
 roster layout is chosen from the file's cells, never its name.
 """
 
 from __future__ import annotations
 
 import re
+import secrets
 import shutil
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Union
 
-from .config import OUTPUT_DIR
+from docanon.security.files import write_private
+
+from .config import RESTORED_DIR
 from .extractors import extract
 from .logging_setup import get_logger
 from .restorer import KeyIndex, RestoreReport, TokenRestorer, build_index, new_report
+from .release_build import rebuild
 from .scrubber import scrub_csv, scrub_docx, scrub_text, scrub_xlsx
 
 log = get_logger("unanon")
 
 # Our own suffix, plus the copy suffix a browser adds to a second download
 # ("x_anon_ab12cd34 (1).csv" arrives as "x_anon_ab12cd34_1.csv").
-_ANON_SUFFIX_RE = re.compile(r"_anon_([0-9a-f]{8})(?:_\d+)?$")
+_ANON_SUFFIX_RE = re.compile(r"_anon_([0-9a-f]{32}|[0-9a-f]{8})(?:_\d+)?$")
 
 
 @dataclass
 class RestoreResult:
     output_path: Path
     report: RestoreReport
+    download_name: str   # shown to the user; the file on disk has an opaque name
     text: str            # re-extracted text of the restored output (for the UI)
 
 
-def _unique_path(base: Path) -> Path:
-    """Never silently overwrite an earlier restore."""
-    if not base.exists():
-        return base
-    i = 1
-    while True:
-        candidate = base.with_name(f"{base.stem}_{i}{base.suffix}")
-        if not candidate.exists():
-            return candidate
-        i += 1
+# Formulas that can send a cell somewhere, or run something.
+_REACHES_OUT_RE = re.compile(
+    r"WEBSERVICE|HYPERLINK|IMPORT(?:DATA|XML|HTML|RANGE|FEED)|ENCODEURL|FILTERXML|RTD\s*\(|CALL\s*\(|REGISTER|IMAGE\s*\(|"
+    r"https?:|\\\\\\\\|\[\d+\]|\|.*!", re.I)
+
+
+def _active_content(path: Path) -> bool:
+    """Does an AI-returned file carry something that could move the restored
+    names off this computer when it is opened?"""
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+        if any(re.search(r"externalLinks/|connections\.xml|vbaProject|embeddings/|activeX|queryTable|webextension", n) for n in names):
+            return True
+        for n in names:
+            if re.fullmatch(r"xl/worksheets/sheet\d*\.xml|xl/workbook\.xml", n):
+                x = z.read(n).decode("utf-8", "replace")
+                if any(_REACHES_OUT_RE.search(f) for f in re.findall(r"<(?:f|definedName)[^>]*>([^<]*)<", x)):
+                    return True
+            elif n.endswith(".rels"):
+                x = z.read(n).decode("utf-8", "replace")
+                for r in re.findall(r"<Relationship [^>]*>", x):
+                    if 'TargetMode="External"' in r and "/hyperlink" not in r:
+                        return True
+    return False
+
+
+def _csv_make_safe(path: Path) -> None:
+    import csv
+    import io
+
+    from docanon.formats.write import csv_safe
+    text = path.read_text(encoding="utf-8", newline="")
+    rows = list(csv.reader(io.StringIO(text, newline="")))
+    if any(csv_safe(c) != c for r in rows for c in r):
+        buf = io.StringIO(newline="")
+        csv.writer(buf).writerows([[csv_safe(c) for c in r] for r in rows])
+        write_private(path, buf.getvalue().encode("utf-8"))
 
 
 def _tables(extracted) -> list:
@@ -120,7 +152,9 @@ def restore_file(input_path: Path, index: KeyIndex, display_name: str = "") -> R
     out_ext = extracted.output_ext
 
     stem = _ANON_SUFFIX_RE.sub("", Path(display_name or input_path.name).stem) or "document"
-    out_path = _unique_path(OUTPUT_DIR / f"{stem}_restored{out_ext}")
+    # On disk the name says nothing; the friendly name exists only in the
+    # download header.
+    out_path = RESTORED_DIR / f"restored_{secrets.token_hex(16)}{out_ext}"
     overrides, columns = _exact_layout(index, display_name or input_path.name, _tables(extracted))
     if overrides:
         log.info("unanonymize: exact roster layout for %d cell(s), %d appended column(s)",
@@ -155,6 +189,17 @@ def restore_file(input_path: Path, index: KeyIndex, display_name: str = "") -> R
         if wp and wp != input_path and Path(wp).parent.name.startswith("docanon-conv-"):
             shutil.rmtree(Path(wp).parent, ignore_errors=True)
 
+    if out_ext == ".csv":
+        # What an AI tool typed into a cell must not run when it is opened.
+        _csv_make_safe(out_path)
+    elif out_ext in (".xlsx", ".docx") and _active_content(out_path):
+        # Values only: an AI answer must not carry a formula or link that
+        # sends the restored names out when the file is opened.
+        report.active_content_removed = True
+        rebuild(out_path, out_path)
+        log.warning("unanonymize: the returned file had active content - rebuilt with values only")
+    out_path.chmod(0o600)
+
     # Post-restore check: nothing the keys can resolve may remain.
     restored_text = extract(out_path).text
     residual = RestoreReport()
@@ -167,7 +212,7 @@ def restore_file(input_path: Path, index: KeyIndex, display_name: str = "") -> R
         out_path.name, result.bytes_written, report.restored, report.relabeled,
         report.untagged, report.unresolved_count, report.residual,
     )
-    return RestoreResult(output_path=result.output_path, report=report, text=restored_text)
+    return RestoreResult(output_path=out_path, report=report, download_name=f"{stem}_restored{out_ext}", text=restored_text)
 
 
 def unanonymize_file(input_path: Path, key: Union[dict, KeyIndex]) -> Path:

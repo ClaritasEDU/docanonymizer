@@ -9,11 +9,14 @@ Two scans over the output:
      literals, alt text, and metadata are checked even when the extractor
      can't see them.
 
-  2. Regex residue scan - generic shapes (email / phone / SSN / IP / card).
-     These are WARNINGS, not failures. The patterns cannot tell a missed
-     phone number from an invoice number, and a hard gate here dead-ends
-     clean documents (confirmed false positives: any 10-digit number,
-     version strings). Warnings are surfaced to the operator for review.
+  2. Shape scan - generic shapes (email / phone / SSN / IP / card).
+     Since 2026-12-24 (SEC-02) a hit blocks the output too. It is not a dead
+     end: the operator masks the value, or keeps it with a stated reason, and
+     the file is written and checked again.
+
+  3. Findings - docanon.core.verify on the re-opened file: container parts,
+     originals in another spelling, fresh detection by columns, patterns and
+     name lists, and leftovers. This does not use the replacement engine.
 
 Placeholders are excluded from the map scan. A short original ("94", "2B")
 can legitimately occur inside a 12-char ID like [GRADE_3A94F2B1C0DE]; that is
@@ -29,8 +32,12 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from docanon.core import verify as core
+from docanon.core.normalize import squash
+
 from .extractors import extract
 from .logging_setup import get_logger
+from .mapper import VALID_TAGS
 from .replacer import PLACEHOLDER_RE, LiteralReplacer
 
 log = get_logger("verify")
@@ -66,6 +73,8 @@ PATTERNS: dict[str, re.Pattern] = {
 }
 
 _PLACEHOLDER_RE = PLACEHOLDER_RE
+# A sheet title carries its placeholder without brackets.
+_BARE_TOKEN_RE = re.compile(r"(?<![0-9A-Za-z])[A-Z]{2,11}_[0-9A-F]{12}(?![0-9A-Za-z])")
 # Candidate spans for the exact community tokens a roster run wrote; a span is
 # stripped only if it IS one of them (membership, never shape).
 _COMMUNITY_SHAPE_RE = re.compile(r"\[?[IF](?:[0-9A-F]{16}|[0-9A-F]{8})\]?")
@@ -111,8 +120,17 @@ _TEXT_PART_RE = re.compile(r"\.(xml|rels|txt|vml)$", re.IGNORECASE)
 class VerifyResult:
     passed: bool
     map_match_types: list[str] = field(default_factory=list)
-    regex_match_types: list[str] = field(default_factory=list)   # warnings
+    regex_match_types: list[str] = field(default_factory=list)   # shapes still in the output
     total_matches: int = 0                                       # map matches only
+    # What needs a decision: {"id","type","text","why","blocking"}. Holds real
+    # values for the operator's screen - never logged.
+    findings: list[dict] = field(default_factory=list)
+
+    @property
+    def state(self) -> str:
+        if self.passed:
+            return "READY FOR APPROVED AI"
+        return "BLOCKED" if self.total_matches or any(f["blocking"] for f in self.findings) else "REVIEW REQUIRED"
 
 
 def _tag_of(placeholder: str) -> str:
@@ -166,9 +184,59 @@ def _deep_zip_text(path: Path) -> str:
     return "\n".join(chunks)
 
 
+# This app's 17 types <- the core's.
+TO_APP = {"URL": "USERNAME", "SECRET": "ID", "HOUSEHOLD": "PERSON", "SHEET": "ORG"}
+
+
+def accepts(accepted, tag: str, text: str) -> bool:
+    """Did the operator already decide this value may stay? Whole-value match,
+    ignoring case and spacing; the type must fit unless it was given as ''."""
+    n = squash(text)
+    if any(n == squash(t) and (not g or g == tag) for g, t in accepted):
+        return True
+    # Keeping "John Smith" keeps "John" and "Smith" where they stand alone too.
+    words = set(re.findall(r"[^\W_]+", n))
+    return tag == "PERSON" and bool(words) and any(
+        g == "PERSON" and words <= set(re.findall(r"[^\W_]+", squash(t))) for g, t in accepted)
+
+
+def _core_findings(path: Path, replacement_map: dict[str, str], issued: frozenset, accepted, accepted_types) -> list[dict]:
+    target = path.suffix.lower().lstrip(".")
+    data = path.read_bytes()
+    issues, inner = core.check_container(data, target)
+    doc = core.reopen(data, target if target in ("xlsx", "csv", "docx") else "txt")
+    neutral = lambda tag: f"[{tag if tag in VALID_TAGS else 'PERSON'}_{'A0' * 16}]"
+
+    def strip(s: str) -> str:
+        if issued:
+            s = _COMMUNITY_SHAPE_RE.sub(lambda m: neutral("PERSON") if m.group(0) in issued else m.group(0), s)
+        s = _PLACEHOLDER_RE.sub(lambda m: neutral(_tag_of(m.group(0))), s)
+        return _BARE_TOKEN_RE.sub(" ", s)
+    for b in doc.blocks():
+        b.text = strip(b.text)
+    for sec in doc.sections:
+        sec.title = strip(sec.title)
+    originals = {o: _tag_of(p) for o, p in replacement_map.items()}
+    off = {t for t, a in TO_APP.items() if a in accepted_types} | set(accepted_types)
+    issues += core.scan(doc, strip(inner), originals=originals, accepted_types=off)
+    out, seen = [], set()
+    for i in issues:
+        tag = TO_APP.get(i.type, i.type)
+        if i.kind != "container" and (accepts(accepted, tag, i.text) or tag in accepted_types):
+            continue
+        if (tag, i.text) in seen:
+            continue
+        seen.add((tag, i.text))
+        out.append({"id": i.id, "type": tag, "text": i.text, "why": i.why, "blocking": i.severity == "block"})
+    return out
+
+
 def verify_output(output_path: Path, replacement_map: dict[str, str],
-                  extra_protected=None) -> VerifyResult:
-    """Run the verification pass against the freshly scrubbed file.
+                  extra_protected=None, accepted=(), accepted_types=()) -> VerifyResult:
+    """Run the verification pass against the exact file that would be released.
+
+    `accepted`: (type, text) the operator decided to leave as it is.
+    `accepted_types`: types the operator chose not to mask.
 
     `extra_protected`: community identifiers written into the file. A short
     original (a grade "94", a room "A4") can occur inside one by chance; that
@@ -207,17 +275,28 @@ def verify_output(output_path: Path, replacement_map: dict[str, str],
                 continue
             if label == "CREDIT_CARD" and not _luhn_ok(re.sub(r"\D", "", v)):
                 continue
+            tag = {"SSN": "ID", "CREDIT_CARD": "FINANCIAL"}.get(label, label)
+            if tag in accepted_types or accepts(accepted, "", v) or accepts(accepted, tag, v):
+                continue
             regex_match_types.add(label)
             break  # one hit flags the type
 
-    passed = map_total == 0
+    findings = _core_findings(output_path, replacement_map, issued, list(accepted), set(accepted_types))
+    if regex_match_types and not findings:
+        for label in sorted(regex_match_types):
+            for m in PATTERNS[label].finditer(scrubbed):
+                tag = {"SSN": "ID", "CREDIT_CARD": "FINANCIAL"}.get(label, label)
+                if not accepts(accepted, tag, m.group(0)):
+                    findings.append({"id": f"s{len(findings)}", "type": tag, "text": m.group(0),
+                                     "why": "looks like personal data that was not masked", "blocking": False})
+    passed = map_total == 0 and not regex_match_types and not findings
 
     log.info(
-        "verify result: passed=%s map_types=%s warnings=%s map_matches=%d",
+        "verify result: passed=%s map_types=%s shapes=%s map_matches=%d findings=%d",
         passed,
         ",".join(sorted(map_match_types)) or "-",
         ",".join(sorted(regex_match_types)) or "-",
-        map_total,
+        map_total, len(findings),
     )
 
     return VerifyResult(
@@ -225,4 +304,5 @@ def verify_output(output_path: Path, replacement_map: dict[str, str],
         map_match_types=sorted(map_match_types),
         regex_match_types=sorted(regex_match_types),
         total_matches=map_total,
+        findings=findings,
     )

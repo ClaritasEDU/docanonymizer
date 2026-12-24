@@ -34,6 +34,9 @@ import threading
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+from docanon.core.errors import VaultError, VaultLocked
+
+from . import vaultkeeper
 from .config import KEYS_DIR
 from .logging_setup import get_logger
 
@@ -123,8 +126,12 @@ def load_reserved(keys_dir: Optional[Path] = None) -> set[str]:
     for p in keys_dir.glob("*.key.json"):
         try:
             payload = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
+            if vaultkeeper.is_encrypted(payload):
+                payload = vaultkeeper.vault().open(payload, "key", p.name)
+        except VaultLocked:
+            raise                # never issue ids blind
+        except (OSError, ValueError, VaultError):
+            continue             # its ids are in the ledger
         if isinstance(payload, dict):
             reserved |= ids_in_key_payload(payload)
             key_files += 1
@@ -140,5 +147,6 @@ def record_issued(ids: Iterable[str]) -> int:
     LEDGER_FILE.parent.mkdir(parents=True, exist_ok=True)
     with _lock, LEDGER_FILE.open("a", encoding="utf-8") as f:
         f.write("\n".join(fresh) + "\n")
+    LEDGER_FILE.chmod(0o600)
     log.info("ledger updated: %d ids recorded", len(fresh))
     return len(fresh)

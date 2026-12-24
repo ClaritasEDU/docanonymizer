@@ -80,7 +80,7 @@ PATTERNS: list[tuple[str, re.Pattern, Optional[Callable[[str], bool]]]] = [
     ("EMAIL", re.compile(r"(?<![\w.+-])[\w.!#$%&'*+/=?^{|}~-]+@(?:[^\W_](?:[\w-]*[^\W_])?\.)+[^\W\d_]{2,24}\b"), None),
     ("ID", re.compile(r"(?<![\d-])\d{3}[- ]\d{2}[- ]\d{4}(?![\d-])"), ssn),
     ("FINANCIAL", re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b"), iban),
-    ("FINANCIAL", re.compile(r"(?<![\d.-])\d(?:[ -]?\d){12,18}(?![\d.-])"), lambda s: 13 <= len(re.sub(r"\D", "", s)) <= 19 and luhn(re.sub(r"\D", "", s)) and len(set(re.sub(r"\D", "", s))) > 2),
+    ("FINANCIAL", re.compile(r"(?<![\w.-])\d(?:[ -]?\d){12,18}(?![\w-])(?!\.\d)"), lambda s: 13 <= len(re.sub(r"\D", "", s)) <= 19 and luhn(re.sub(r"\D", "", s)) and len(set(re.sub(r"\D", "", s))) > 2),
     ("PHONE", re.compile(r"(?<![\w.-])(?:\+?1[-. ]?)?(?:\(\d{3}\) ?|\d{3}[-. ])\d{3}[-. ]\d{4}(?:\s*(?:x|ext\.?)\s*\d{1,6})?(?![\w-])"), None),
     ("PHONE", re.compile(r"(?<![\w.])\+\d{1,3}[ .-]?(?:\(?\d{1,4}\)?[ .-]?){2,5}\d{2,4}(?!\w)"), lambda s: 9 <= len(re.sub(r"\D", "", s)) <= 15),
     ("IP", re.compile(rf"(?<![\d.]){_IPV4}(?![\d.])"), lambda s: any(len(o) > 1 for o in s.split("."))),
@@ -221,7 +221,9 @@ def column_findings(view: TableView) -> list[Finding]:
     return out
 
 
-_EMPTY = {"n/a", "na", "none", "-", "--", "unknown", "tbd", "?", "x", "yes", "no", "null"}
+_EMPTY = {"n/a", "na", "none", "-", "--", "unknown", "tbd", "?", "x", "yes", "no", "null",
+          # labels of summary rows, which sit under the header like data
+          "total", "totals", "subtotal", "sub-total", "grand total", "average", "sum", "count"}
 
 
 def _split_people(b: Block, s: int, e: int, role: str) -> list[Finding]:

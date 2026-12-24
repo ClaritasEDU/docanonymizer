@@ -178,7 +178,7 @@ def _csv(rows) -> bytes:
 def test_commit_carries_an_idempotency_key_of_the_canonical_body(ifg):
     c = _client()
     sid = _decided(c, ifg)
-    assert c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []}).status_code == 200
+    assert c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []}).status_code == 200
     assert _wait_results(c, sid)["verify_result"]["passed"]
     [body] = ifg.commits()
     key = body["idempotency_key"]
@@ -193,7 +193,7 @@ def test_a_commit_timeout_freezes_the_file_and_the_resend_replays(ifg, monkeypat
     c = _client()
     sid = _decided(c, ifg)
     ifg.delay["commit"] = 2.5                    # Family Graph writes, then answers too late
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})
     assert r.status_code == 504
     msg = r.get_json()["error"]
     assert "comes back as known" not in msg
@@ -209,17 +209,17 @@ def test_a_commit_timeout_freezes_the_file_and_the_resend_replays(ifg, monkeypat
         rr = c.post(f"/api/anonymize/{sid}/community/{path}", json=payload)
         assert rr.status_code == 409, (path, payload, rr.get_json())
     assert c.get(f"/api/anonymize/{sid}/community").get_json()["decisions"] == {DECISION["key"]: ATTACH}
-    rr = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": [], "deselected_types": ["PERSON"]})
+    rr = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": [], "deselected_types": ["PERSON"]})
     assert rr.status_code == 409 and c.get(f"/api/anonymize/{sid}/community").get_json()["status"] == "commit_unknown"
     # Keeping a name now would change which people the commit writes.
-    rr = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": ["Emma"]})
+    rr = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": ["Emma"]})
     assert rr.status_code == 409
     assert len(ifg.commits()) == 1
     assert list(OUTPUT_DIR.iterdir()) == [] and not list(KEYS_DIR.glob("*.key.json"))
 
     # CONFIRM again: the same body and key go out and Family Graph replays.
     ifg.delay.clear()
-    assert c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []}).status_code == 200
+    assert c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []}).status_code == 200
     res = _wait_results(c, sid)
     assert res["verify_result"]["passed"] and res["community"]["status"] == "committed"
     first, second = ifg.commits()
@@ -233,13 +233,13 @@ def test_a_dropped_connection_freezes_the_file_too(ifg):
     c = _client()
     sid = _decided(c, ifg)
     ifg.drop = True
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})
     assert r.status_code == 502
     assert r.get_json()["community"]["status"] == "commit_unknown"
     assert c.post(f"/api/anonymize/{sid}/community/decide",
                   json={"key": DECISION["key"], "action": "create"}).status_code == 409
     ifg.drop = False
-    assert c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []}).status_code == 200
+    assert c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []}).status_code == 200
     assert _wait_results(c, sid)["verify_result"]["passed"]
     assert ifg.writes == 1 and ifg.commits()[0] == ifg.commits()[1]
 
@@ -252,9 +252,9 @@ def test_a_frozen_resend_that_family_graph_refuses_unfreezes_for_review(ifg, mon
     sid = _decided(c, ifg)
     ifg.expect = {DECISION["key"]: {"action": "create"}}          # Family Graph wants something else
     ifg.delay["commit"] = 2.5
-    assert c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []}).status_code == 504
+    assert c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []}).status_code == 504
     ifg.delay.clear()
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})
     assert r.status_code == 409 and r.get_json()["community"]["status"] == "ready"
     assert ifg.writes == 0
     assert c.post(f"/api/anonymize/{sid}/community/decide",
@@ -265,7 +265,7 @@ def test_a_clean_refusal_by_status_does_not_freeze(ifg):
     c = _client()
     sid = _decided(c, ifg)
     ifg.commit_status = 403
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})
     assert r.status_code == 502 and r.get_json()["community"]["status"] == "ready"
     assert c.post(f"/api/anonymize/{sid}/community/decide",
                   json={"key": DECISION["key"], "action": "undo"}).status_code == 200
@@ -277,12 +277,12 @@ def test_an_idempotency_conflict_is_explained_and_stays_frozen(ifg, monkeypatch)
     c = _client()
     sid = _decided(c, ifg)
     ifg.delay["commit"] = 2.5
-    assert c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []}).status_code == 504
+    assert c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []}).status_code == 504
     ifg.delay.clear()
     # Family Graph holds this key for a different request (should never happen).
     key = pipeline.get_session(sid).community.commit_body["idempotency_key"]
     ifg.keys[key] = ("different", {})
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})
     assert r.status_code == 502 and "different" in r.get_json()["error"]
     assert r.get_json()["community"]["status"] == "commit_unknown"
 
@@ -325,14 +325,15 @@ def test_another_web_page_cannot_change_family_graph_settings(ifg):
     assert r.status_code == 200 and _stored()["category"] == "church"
 
 
-def test_every_state_changing_api_route_checks_the_origin():
+def test_every_state_changing_api_route_checks_the_origin(monkeypatch):
+    monkeypatch.setenv("DOCANON_DEV_GITHUB_EXPORT", "1")
     c = _client()
     for path in ("/api/endpoints", "/api/github", "/api/github/push", "/api/keys/import",
                  "/api/unanonymize/text", "/api/anonymize/abc/confirm", "/api/anonymize/abc/community/decide"):
         r = c.post(path, json={}, headers={"Origin": "http://evil.example"})
         assert r.status_code == 403, path
     assert c.get("/api/health", headers={"Host": "evil.example:5000"}).status_code == 403
-    assert c.get("/api/health", headers={"Host": "127.0.0.1:5000"}).status_code == 200
+    assert c.get("/api/health", headers={"Host": "127.0.0.1:5000"}).status_code == 401   # right host, no session cookie there
 
 
 def test_a_new_family_graph_url_never_inherits_the_stored_key(ifg):
@@ -393,7 +394,7 @@ def test_a_session_in_a_long_commit_survives_the_health_poll(ifg, monkeypatch):
     out = {}
     c2 = c.application.test_client()
     t = threading.Thread(target=lambda: out.setdefault(
-        "r", c2.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})))
+        "r", c2.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})))
     t.start()
     for _ in range(100):
         if sess.fg_busy == "commit":
@@ -416,7 +417,7 @@ def test_a_name_kept_as_original_is_not_given_a_community_id(ifg):
     rows[1][6] = "Emma Smith helps Liam"
     c = _client()
     sid = _decided(c, ifg, _csv(rows))
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": ["Emma", "Emma Smith"]})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": ["Emma", "Emma Smith"]})
     assert r.status_code == 200, r.get_json()
     res = _wait_results(c, sid)
     assert res["verify_result"]["passed"], res
@@ -427,7 +428,8 @@ def test_a_name_kept_as_original_is_not_given_a_community_id(ifg):
     assert table[1][0] == "Emma", "her name cell keeps the text the operator chose"
     # Kept in the notes too; Liam (not kept) is still replaced there.
     assert table[2][6].startswith("Emma ") and "helps" in table[2][6] and "Liam" not in table[2][6]
-    key = json.loads((KEYS_DIR / res["key_filename"]).read_text())
+    from app.key_files import load_key_file
+    key = load_key_file(KEYS_DIR / res["key_filename"])
     assert all(v.get("display") != "Emma Smith" for v in key["identity_registry"].values())
     assert "I4AD4825DB3958878" not in out
 
@@ -435,7 +437,7 @@ def test_a_name_kept_as_original_is_not_given_a_community_id(ifg):
 def test_keeping_a_name_the_file_does_not_hold_changes_nothing(ifg):
     c = _client()
     sid = _decided(c, ifg)
-    assert c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": ["Nobody Here"]}).status_code == 200
+    assert c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": ["Nobody Here"]}).status_code == 200
     assert _wait_results(c, sid)["verify_result"]["passed"]
     assert ifg.commits()[0]["decisions"] == {DECISION["key"]: ATTACH}
 
@@ -456,7 +458,7 @@ def test_results_count_people_decided_new_as_new(ifg):
     _connect(c, ifg.url)
     sid, _ = _detect(c, _roster_csv(), "roster.csv")
     c.post(f"/api/anonymize/{sid}/community/decide", json={"key": DECISION["key"], "action": "create"})
-    assert c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []}).status_code == 200
+    assert c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []}).status_code == 200
     cm = _wait_results(c, sid)["community"]
     # Five distinct people, all minted by this commit; Jane appears twice.
     assert cm["people"] == {"known": 0, "new": 5, "skipped": 0}

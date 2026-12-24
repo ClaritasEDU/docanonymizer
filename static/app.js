@@ -42,7 +42,8 @@
     unanon: { file: null },               // file to restore
     keys: [],                             // saved keys from /api/keys
     keysSelected: new Set(),              // key names ticked in the picker
-    keysSeen: new Set(),                  // names already shown (new ones default on)
+    findings: new Map(),                  // open findings answered so far
+    keyName: "",
     restoredText: "",
     restoredName: "",
     finished: false,                      // current session reached verify
@@ -114,11 +115,20 @@
     return el;
   };
 
+  // Every change carries this page's CSRF token. Shadows window.fetch on
+  // purpose, so no call in this file can forget it.
+  const GITHUB = !!document.getElementById("panel-github");
+  const CSRF = document.querySelector("meta[name=csrf]").content;
+  const fetch = (path, opts = {}) => window.fetch(path, {
+    ...opts, headers: { ...(opts.headers || {}), "X-Docanon-CSRF": CSRF },
+  });
+
   async function api(path, opts = {}) {
     const resp = await fetch(path, {
-      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
       ...opts,
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
     });
+    if (resp.status === 401) { window.location.href = "/"; throw new Error("locked"); }
     const ct = resp.headers.get("content-type") || "";
     const body = ct.includes("application/json") ? await resp.json() : await resp.text();
     if (!resp.ok) {
@@ -267,9 +277,8 @@
   async function confirmNonlocal(payload) {
     const isLocal = await checkLocalUrl(payload.base_url);
     if (isLocal) return true;
-    if (!confirm("This URL is NON-LOCAL. Document text WILL be sent to an external server. Continue anyway?")) return false;
-    payload.allow_nonlocal = true;
-    return true;
+    alert("Only a model on this machine, or a local network server over https, can be used. There is no override.");
+    return false;
   }
 
   // ----- GitHub manager -----
@@ -475,8 +484,8 @@
     const sid = state.sessionId;
     if (!sid || state.finished) return;
     const url = `/api/anonymize/${sid}/cancel`;
-    if (useBeacon && navigator.sendBeacon) navigator.sendBeacon(url);
-    else fetch(url, { method: "POST", keepalive: true }).catch(() => {});
+    // keepalive survives the page closing; a beacon could not carry the token.
+    fetch(url, { method: "POST", keepalive: !!useBeacon }).catch(() => {});
   }
 
   async function uploadAndDetect(file) {
@@ -700,10 +709,16 @@
       show($("confirm-progress"));
       setCommunityBusy(true);
     }
+    const writes = cm && (cm.status === "ready" || cm.status === "commit_unknown") && !state.deselectedTypes.has("PERSON");
+    if (writes && !confirm("This saves the people and households of this file to Family Graph. Matching so far was a dry run.\n\nOK saves them. Cancel changes nothing - you can also continue without community ids.")) {
+      confirmFailed("Nothing was written to Family Graph and nothing was scrubbed.", null);
+      return;
+    }
     try {
       await api(`/api/anonymize/${sid}/confirm`, {
         method: "POST",
-        body: JSON.stringify({ deselected: [...state.deselected], deselected_types: [...state.deselectedTypes] }),
+        body: JSON.stringify({ deselected: [...state.deselected], deselected_types: [...state.deselectedTypes],
+                               approve_family_graph_write: !!writes }),
       });
     } catch (exc) {
       if (exc.status === undefined) {
@@ -785,6 +800,7 @@
         }
         if (r.verify_result) {
           clearInterval(state.polling);
+          if ((r.findings || []).length) { renderFindings(r); await refreshLog(); return; }
           renderResults(r);
           await refreshLog();
         }
@@ -793,6 +809,65 @@
   }
 
   function renderScrubSteps(steps) { renderSteps("progress-scrub", steps); }
+
+  // ----- Findings: masked or kept with a reason, one by one -----
+  const REASON_TEXT = {
+    public_information: "already public",
+    not_personal: "not personal information",
+    needed_for_analysis: "needed for the analysis, and approved",
+    checked_against_source: "checked against the original",
+  };
+
+  function renderFindings(r) {
+    state.findings = new Map();                       // id -> {action, reason}
+    const host = $("findings");
+    host.innerHTML = "";
+    for (const f of r.findings) {
+      const coverage = f.type === "COVERAGE";
+      const card = create("div", { class: "community-item" });
+      const head = create("div", { class: "head" });
+      head.textContent = coverage ? `COULD NOT READ: ${f.text}` : `${f.type}  ${f.text}`;
+      const why = create("div", { class: "why" });
+      why.textContent = f.why;
+      const sel = create("select", { "aria-label": `decision for ${f.type} ${f.text}` });
+      const opt = (v, t) => { const o = create("option", { value: v }); o.textContent = t; sel.append(o); };
+      opt("", "- choose -");
+      if (!coverage) opt("mask", "MASK IT EVERYWHERE");
+      if (!f.blocking) for (const x of coverage ? ["checked_against_source"] : r.reasons) opt(x, coverage ? "LEAVE IT OUT - I read the original" : `KEEP - ${REASON_TEXT[x] || x}`);
+      sel.addEventListener("change", () => {
+        if (!sel.value) state.findings.delete(f.id);
+        else state.findings.set(f.id, sel.value === "mask" ? { action: "mask" } : { action: "allow", reason: sel.value });
+        card.classList.toggle("decided", !!sel.value);
+        paintFindings(r.findings.length);
+      });
+      card.append(head, why, create("div", { class: "acts" }, [sel]));
+      host.append(card);
+    }
+    hide($("findings-error"));
+    show($("block-findings"));
+    paintFindings(r.findings.length);
+  }
+
+  function paintFindings(total) {
+    $("findings-meta").textContent = `${state.findings.size} of ${total} answered`;
+    $("btn-findings-apply").disabled = state.findings.size !== total;
+  }
+
+  async function applyFindings() {
+    $("btn-findings-apply").disabled = true;
+    try {
+      await api(`/api/anonymize/${state.sessionId}/resolve`, {
+        method: "POST",
+        body: JSON.stringify({ items: [...state.findings].map(([id, d]) => ({ id, ...d })) }),
+      });
+      hide($("block-findings"));
+      startScrubView();
+    } catch (exc) {
+      $("findings-error").textContent = `[!] ${exc.message}`;
+      show($("findings-error"));
+      $("btn-findings-apply").disabled = false;
+    }
+  }
 
   function renderResults(r) {
     state.finished = true;
@@ -806,12 +881,13 @@
     lines.push({ text: rule, cls: "rule" });
     lines.push({ text: `COMPLETE: ${r.output_filename || "-"}` });
     if (verified) {
-      lines.push({ text: "VERIFIED: 0 RESIDUAL PII DETECTED", cls: "verified" });
-      const warns = (r.verify_result && r.verify_result.warnings) || [];
-      if (warns.length) {
-        lines.push({ text: `[!] PATTERNS RESEMBLING ${warns.join(", ")} REMAIN`, cls: "warnline" });
-        lines.push({ text: `    These can be false alarms (any 10-digit number looks`, cls: "warnline" });
-        lines.push({ text: `    like a phone). Skim the output before sharing.`, cls: "warnline" });
+      lines.push({ text: "READY FOR APPROVED AI", cls: "verified" });
+      lines.push({ text: "Checked, not certified anonymous. The facts that remain" });
+      lines.push({ text: "can still point to someone. Read it before you share it." });
+      const kept = (r.dispositions || []).filter((d) => d.action === "allow").length;
+      if (kept) lines.push({ text: `[i] ${kept} value(s) kept by your decision`, cls: "warnline" });
+      for (const c of r.coverage || []) {
+        if (c.status === "removed") lines.push({ text: `[i] left out: ${c.count} ${c.what}${c.detail ? " - " + c.detail : ""}` });
       }
     } else if (r.verify_result) {
       const types = r.verify_result.map_match_types || [];
@@ -855,7 +931,8 @@
     $("btn-dl-file").disabled = !verified;
     $("btn-dl-key").disabled = !verified;
     $("btn-view-text").disabled = !verified;
-    $("btn-push-github").disabled = !verified;
+    if ($("btn-push-github")) $("btn-push-github").disabled = !verified;
+    state.keyName = r.key_filename;
     // Reset the view-on-screen panel for each new run, then show the verified
     // output straight away - seeing it is the next step in the flow.
     hide($("block-screen-text"));
@@ -1178,7 +1255,9 @@
     $("progress-scrub").innerHTML = "";
     hide($("lbl-results"));
     hide($("block-results"));
-    hide($("panel-push"));
+    if (GITHUB) hide($("panel-push"));
+    hide($("block-findings"));
+    state.findings = new Map();
     hide($("block-screen-text"));
     $("screen-text").value = "";
   }
@@ -1255,16 +1334,18 @@
     }
     state.keys = data.keys || [];
     const names = new Set(state.keys.map((k) => k.name));
-    // Keys that disappeared are dropped; newly seen current-format keys start
-    // selected (IDs are unique across keys, so selecting them is always safe).
+    // Nothing is preselected: a key opens real names, so picking it is a choice.
     for (const n of [...state.keysSelected]) if (!names.has(n)) state.keysSelected.delete(n);
-    for (const k of state.keys) {
-      if (!state.keysSeen.has(k.name)) {
-        state.keysSeen.add(k.name);
-        if (k.format !== "legacy") state.keysSelected.add(k.name);
-      }
-    }
-    renderKeys();
+    const old = state.keys.filter((k) => !k.encrypted).length;
+    const backups = data.plaintext_backups || 0;
+    $("keys-migrate").classList.toggle("hidden", !(old || backups));
+    $("btn-keys-migrate").classList.toggle("hidden", !old);
+    $("btn-keys-delete-old").classList.toggle("hidden", !backups);
+    $("keys-migrate-text").textContent = old
+      ? `[!] ${old} key(s) from an older version are stored unencrypted.`
+      : backups ? `[!] ${backups} unencrypted original(s) are kept in keys/plaintext-backup. Try a restore first, then delete them.` : "";
+    if (data.locked) $("key-list").textContent = "The vault is locked.";
+    else renderKeys();
   }
 
   function renderKeys() {
@@ -1290,6 +1371,9 @@
         `${Number(k.ids).toLocaleString()} ids`)]);
       if (k.format === "legacy") {
         count.append(create("span", { class: "legacy" }, [document.createTextNode("[LEGACY 4-CHAR]")]));
+      }
+      if (!k.encrypted) {
+        count.append(create("span", { class: "legacy" }, [document.createTextNode("[UNENCRYPTED]")]));
       }
       const row = create("label", { class: "key-row" }, [cb, info, count]);
       host.append(row);
@@ -1336,11 +1420,15 @@
       if (!f) return;
       const fd = new FormData();
       fd.append("key", f);
+      if ((await f.slice(0, 4096).text()).includes("docanon-export")) {
+        const p = await askPassphrase("[ IMPORT KEY ]", "This export is encrypted. Enter the passphrase it was made with.");
+        if (p === null) return;
+        fd.append("passphrase", p);
+      }
       try {
         const resp = await fetch("/api/keys/import", { method: "POST", body: fd });
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.error || "import failed");
-        state.keysSeen.add(data.imported);
         state.keysSelected.add(data.imported);   // an import is an explicit choice
         await loadKeys();
       } catch (exc) {
@@ -1359,6 +1447,12 @@
     });
   }
 
+  // More than one key opens several files at once. Ask, every time.
+  function keysApproved() {
+    const n = state.keysSelected.size;
+    return n < 2 || confirm(`${n} keys are selected. Restoring opens the real names of all ${n} files. Does this answer really draw on more than one?`);
+  }
+
   function showUnanonError(msg) {
     const el = $("unanon-result");
     el.textContent = `[!] ${msg}`;
@@ -1375,13 +1469,14 @@
   }
 
   async function runRestoreText() {
+    if (!keysApproved()) return;
     clearRestoreOutput();
     const btn = $("btn-restore-text");
     btn.disabled = true;
     try {
       const data = await api("/api/unanonymize/text", {
         method: "POST",
-        body: JSON.stringify({ text: $("restore-input").value, keys: [...state.keysSelected] }),
+        body: JSON.stringify({ text: $("restore-input").value, keys: [...state.keysSelected], approve_multiple: state.keysSelected.size > 1 }),
       });
       showRestored(data.text, data.report, "restored.txt", null);
     } catch (exc) {
@@ -1392,17 +1487,19 @@
   }
 
   async function runUnanonymize() {
+    if (!keysApproved()) return;
     clearRestoreOutput();
     const fd = new FormData();
     fd.append("file", state.unanon.file);
     fd.append("keys", JSON.stringify([...state.keysSelected]));
+    fd.append("approve_multiple", String(state.keysSelected.size > 1));
     const btn = $("btn-unanonymize");
     btn.disabled = true;
     try {
       const resp = await fetch("/api/unanonymize", { method: "POST", body: fd });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || "failed");
-      const txtName = data.output_filename.replace(/\.[^.]+$/, "") + ".txt";
+      const txtName = data.download_name.replace(/\.[^.]+$/, "") + ".txt";
       showRestored(data.text, data.report, txtName, data);
     } catch (exc) {
       showUnanonError(exc.message);
@@ -1415,14 +1512,14 @@
     state.restoredText = text || "";
     state.restoredName = txtName;
     renderRestoreReport(report, fileData);
-    setTabular($("restored-text"), fileData ? fileData.output_filename : "");
+    setTabular($("restored-text"), fileData ? fileData.download_name : "");
     $("restored-text").value = state.restoredText;
     $("restored-meta").textContent = `${state.restoredText.length.toLocaleString()} chars`;
     const link = $("btn-dl-restored-file");
     if (fileData) {
       link.href = fileData.download_url;
-      link.setAttribute("download", fileData.output_filename);
-      link.textContent = `[ DOWNLOAD ${fileData.output_filename.split(".").pop().toUpperCase()} ]`;
+      link.setAttribute("download", fileData.download_name);
+      link.textContent = `[ DOWNLOAD ${fileData.download_name.split(".").pop().toUpperCase()} ]`;
       show(link);
     }
     show($("lbl-restore"));
@@ -1437,7 +1534,7 @@
     const lines = [];
     const W = 14, N = 8;
     lines.push({ text: rule, cls: "rule" });
-    if (fileData) lines.push({ text: `FILE: ${fileData.output_filename}` });
+    if (fileData) lines.push({ text: `FILE: ${fileData.download_name}` });
     const clean = r.unresolved_count === 0 && r.residual === 0;
     lines.push({
       text: `RESTORED: ${r.restored.toLocaleString()} identifier(s) -> original values`,
@@ -1475,6 +1572,10 @@
         lines.push({ text: `    (+${r.unresolved.length - shown.length} more)`, cls: "failed" });
       }
       lines.push({ text: `    Select more keys, or check the AI did not alter these.`, cls: "failed" });
+    }
+    if (r.active_content_removed) {
+      lines.push({ text: "[!] The AI's file had formulas or links that reach outside. They were", cls: "unresolved" });
+      lines.push({ text: "    removed, so opening it cannot send the real names anywhere.", cls: "unresolved" });
     }
     if (r.residual) {
       lines.push({ text: `[!] ${r.residual} identifier(s) could not be written back into the file.`, cls: "failed" });
@@ -1519,20 +1620,21 @@
     renderPiiGrid();
     rebindDropzones();
     bindUnanonymize();
+    await ensureUnlocked();
     loadKeys();
 
     await loadEndpoints();
-    await loadGithub();
+    if (GITHUB) await loadGithub();
     await loadFamilyGraph();
     await refreshLog();
 
     // Status bar buttons
     $("btn-toggle-endpoints").addEventListener("click", () => {
       $("panel-endpoints").classList.toggle("hidden");
-      hide($("panel-github"));
+      if (GITHUB) hide($("panel-github"));
       hide($("panel-familygraph"));
     });
-    $("btn-toggle-github").addEventListener("click", () => {
+    if (GITHUB) $("btn-toggle-github").addEventListener("click", () => {
       $("panel-github").classList.toggle("hidden");
       hide($("panel-endpoints"));
       hide($("panel-familygraph"));
@@ -1540,7 +1642,7 @@
     $("btn-toggle-familygraph").addEventListener("click", () => {
       $("panel-familygraph").classList.toggle("hidden");
       hide($("panel-endpoints"));
-      hide($("panel-github"));
+      if (GITHUB) hide($("panel-github"));
     });
 
     // Family Graph connection
@@ -1680,7 +1782,8 @@
       } catch (exc) { alert(`Save failed: ${exc.message}`); }
     });
 
-    // GitHub manager form
+    // GitHub manager form (developer start only)
+    if (GITHUB) {
     $("btn-add-github").addEventListener("click", () => openGithubForm(null));
     $("btn-cancel-github").addEventListener("click", closeGithubForm);
     $("btn-test-github").addEventListener("click", async () => {
@@ -1702,6 +1805,7 @@
         loadGithub();
       } catch (exc) { alert(`Save failed: ${exc.message}`); }
     });
+    }
 
     // SANITIZE ALL re-selects every PII type.
     $("btn-sanitize-all").addEventListener("click", () => {
@@ -1721,7 +1825,7 @@
       window.location.href = `/api/anonymize/${state.sessionId}/download/file`;
     });
     $("btn-dl-key").addEventListener("click", () => {
-      window.location.href = `/api/anonymize/${state.sessionId}/download/key`;
+      exportKey();
     });
     $("btn-view-text").addEventListener("click", () => loadScreenText(true));
     $("btn-hide-text").addEventListener("click", () => hide($("block-screen-text")));
@@ -1729,6 +1833,7 @@
       copyText($("screen-text").value, $("btn-copy-text")));
     $("btn-copy-ai").addEventListener("click", () =>
       copyText(`${AI_NOTE}\n\n${$("screen-text").value}`, $("btn-copy-ai")));
+    if (GITHUB) {
     $("btn-push-github").addEventListener("click", () => {
       show($("panel-push"));
       const sel = $("push-conn");
@@ -1747,6 +1852,7 @@
             connection_id: $("push-conn").value,
             branch: $("push-branch").value,
             path: $("push-path").value,
+            synthetic: confirm("Developer export. Does this file hold SYNTHETIC test data only?"),
           }),
         });
         result.innerHTML = `pushed - <a href="${r.html_url}" target="_blank" rel="noopener">${escapeHtml(r.path)}</a> (${r.sha?.slice(0, 7) || ""})`;
@@ -1754,6 +1860,31 @@
         result.textContent = `failed: ${exc.message}`;
       }
       refreshLog();
+    });
+    }
+    $("btn-findings-apply").addEventListener("click", applyFindings);
+    $("btn-findings-mask").addEventListener("click", () => {
+      document.querySelectorAll("#findings select").forEach((s) => {
+        if (s.querySelector("option[value=mask]")) { s.value = "mask"; s.dispatchEvent(new Event("change")); }
+      });
+    });
+    $("btn-findings-cancel").addEventListener("click", cancelSession);
+    $("btn-lock").addEventListener("click", async () => {
+      await api("/api/vault/lock", { method: "POST" });
+      window.location.href = "/";
+    });
+    $("btn-keys-migrate").addEventListener("click", async () => {
+      if (!confirm("Encrypt the old keys? Each new copy is read back and compared first. The originals move to keys/plaintext-backup and are not deleted.")) return;
+      try {
+        const r = await api("/api/keys/migrate", { method: "POST", body: JSON.stringify({ consent: true }) });
+        if (r.failed) showUnanonError(`${r.failed} key(s) could not be encrypted and were left as they were.`);
+      } catch (exc) { showUnanonError(exc.message); }
+      loadKeys();
+    });
+    $("btn-keys-delete-old").addEventListener("click", async () => {
+      if (!confirm("Delete the unencrypted originals for good? Do this only after a restore with the encrypted keys has worked.")) return;
+      await api("/api/keys/delete-plaintext", { method: "POST", body: JSON.stringify({ confirm: true }) });
+      loadKeys();
     });
 
     // Tabs
@@ -1782,6 +1913,62 @@
     // Closing or reloading the tab mid-run must not strand the upload.
     window.addEventListener("pagehide", () => cancelUnfinished(true));
   });
+
+  // A masked passphrase field. Resolves to null when closed.
+  function askPassphrase(title, note, twice) {
+    const dlg = $("dlg-pass");
+    $("pass-title").textContent = title;
+    $("pass-note").textContent = note;
+    $("pass-1").value = $("pass-2").value = "";
+    $("pass-repeat").classList.toggle("hidden", !twice);
+    $("pass-1").autocomplete = twice ? "new-password" : "current-password";
+    hide($("pass-error"));
+    return new Promise((resolve) => {
+      $("form-pass").onsubmit = (e) => {
+        e.preventDefault();
+        const v = $("pass-1").value;
+        const bad = twice && v.length < 12 ? "Use 12 characters or more."
+          : twice && v !== $("pass-2").value ? "The two entries differ." : !v ? "Enter the passphrase." : "";
+        if (bad) { $("pass-error").textContent = `[!] ${bad}`; show($("pass-error")); return; }
+        dlg.onclose = null;
+        dlg.close();
+        $("pass-1").value = $("pass-2").value = "";
+        resolve(v);
+      };
+      $("btn-pass-cancel").onclick = () => dlg.close();
+      dlg.onclose = () => resolve(null);
+      dlg.showModal();
+    });
+  }
+
+  // Only when a passphrase protects the vault. Everything else unlocks itself.
+  async function ensureUnlocked() {
+    let v = await api("/api/vault");
+    let note = v.needs_setup ? "This protects the real names behind your identifiers. It cannot be recovered."
+      : "Enter the passphrase to open your keys.";
+    while (v.locked) {
+      const pass = await askPassphrase(v.needs_setup ? "[ SET A VAULT PASSPHRASE ]" : "[ UNLOCK THE VAULT ]", note, v.needs_setup);
+      if (pass === null) { note = "The app needs the vault. Enter the passphrase to go on."; continue; }
+      try { v = await api("/api/vault/unlock", { method: "POST", body: JSON.stringify({ passphrase: pass }) }); }
+      catch (exc) { note = `[!] ${exc.message}`; }
+    }
+  }
+
+  async function exportKey() {
+    const pass = await askPassphrase("[ EXPORT ENCRYPTED KEY ]", "Choose a passphrase for this export (12 characters or more). It cannot be recovered. The key opens the real names, so never give it to an AI tool.", true);
+    if (pass === null) return;
+    try {
+      const resp = await fetch("/api/keys/export", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: state.keyName, passphrase: pass }),
+      });
+      if (!resp.ok) throw new Error((await resp.json()).error || "export failed");
+      const a = create("a", { href: URL.createObjectURL(await resp.blob()), download: "key-export.docanon.json" });
+      document.body.append(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 0);
+    } catch (exc) { alert(exc.message); }
+  }
 
   function switchTab(which) {
     if (which === "unanonymize") loadKeys();   // pick up keys from recent runs

@@ -46,7 +46,8 @@ def test_save_key_file_records_ids_in_ledger():
     r.add("Jane Smith", "PERSON")
     r.add("jane@x.org", "EMAIL")
     path = save_key_file("abcd1234", "donors.xlsx", {}, ["PERSON", "EMAIL"], r)
-    payload = json.loads(path.read_text())
+    from app.key_files import load_key_file
+    payload = load_key_file(path)
     assert payload["id_format"] == "hex12"
     ledger = set(ids.LEDGER_FILE.read_text().split())
     assert ledger == set(r.entities)

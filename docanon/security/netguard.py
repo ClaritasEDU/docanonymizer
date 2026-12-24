@@ -99,7 +99,7 @@ class LocalHTTP:
         self.base_url = base_url.rstrip("/")
         self.ca_file, self.client_cert, self.trusted = ca_file, client_cert, trusted_internal
 
-    def request(self, method: str, path: str, *, headers: Optional[dict] = None, **kw) -> requests.Response:
+    def request(self, method: str, path: str, *, headers: Optional[dict] = None, raise_on_redirect: bool = True, **kw) -> requests.Response:
         if not path.startswith("/") or "://" in path:
             raise EgressDenied("invalid request path")
         t = check_origin(self.base_url, self.trusted)
@@ -113,7 +113,7 @@ class LocalHTTP:
         kw.pop("allow_redirects", None)
         r = s.request(method, f"{t.scheme}://{addr}:{t.port}{base_path}{path}", headers=h,
                       allow_redirects=False, verify=self.ca_file or True, cert=self.client_cert, **kw)
-        if r.is_redirect or r.status_code in (300, 301, 302, 303, 305, 307, 308):
+        if raise_on_redirect and (r.is_redirect or r.status_code in (300, 301, 302, 303, 305, 307, 308)):
             r.close()
             raise EgressDenied("the server answered with a redirect, which is never followed")
         return r

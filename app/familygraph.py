@@ -33,8 +33,10 @@ from urllib.parse import urlparse
 import requests
 import urllib3
 
-from . import endpoints as endpoints_mod
-from .config import FAMILYGRAPH_FILE, FAMILYGRAPH_ROSTER_TIMEOUT_S, FAMILYGRAPH_TIMEOUT_S
+from docanon.core.errors import EgressDenied
+from docanon.security.netguard import LocalHTTP, check_origin
+
+from .config import FAMILYGRAPH_FILE, FAMILYGRAPH_ROSTER_TIMEOUT_S, FAMILYGRAPH_TIMEOUT_S, LAN_CA_FILE
 from .logging_setup import get_logger
 
 log = get_logger("familygraph")
@@ -123,11 +125,12 @@ def _validate_url(url: str) -> str:
         raise ValueError("Family Graph URL must look like http://127.0.0.1:3500")
     if parsed.path not in ("", "/"):
         raise ValueError("Family Graph URL is the server address only, no path")
-    if not endpoints_mod.is_local_url(url):
+    try:
+        check_origin(url)
+    except EgressDenied as exc:
         raise ValueError(
-            "Family Graph must run on this machine or the local network. "
-            "A roster is never sent to a non-local address."
-        )
+            "Family Graph must run on this machine or the local network, and over https unless it is "
+            f"on this machine. A roster is never sent to a non-local address. ({exc})") from None
     return url
 
 
@@ -176,10 +179,10 @@ def clear() -> bool:
 # HTTP
 # ---------------------------------------------------------------------------
 
-def _session() -> requests.Session:
-    s = requests.Session()
-    s.trust_env = False          # never route a roster through a proxy
-    return s
+def _client(base: str) -> LocalHTTP:
+    """Address checked and pinned per request, certificate verified, no
+    proxies, redirects never followed."""
+    return LocalHTTP(base, ca_file=LAN_CA_FILE)
 
 
 def _read_timed_out(exc: requests.ConnectionError) -> bool:
@@ -234,12 +237,14 @@ def _call(method: str, path: str, body: Optional[dict] = None, timeout: Optional
     }
     started = time.monotonic()
     try:
-        with _session() as sess:
-            resp = sess.request(
-                method, f"{base}{path}", json=body, headers=headers,
-                timeout=(_CONNECT_TIMEOUT_S, read_timeout),
-                allow_redirects=False,
-            )
+        # A redirect is returned as its own status, not raised: after a commit
+        # it means "reached, outcome unknown", never "not sent".
+        resp = _client(base).request(
+            method, path, json=body, headers=headers,
+            timeout=(_CONNECT_TIMEOUT_S, read_timeout), raise_on_redirect=False,
+        )
+    except EgressDenied as exc:
+        raise FamilyGraphError(str(exc), 0, not_sent=True) from exc
     except requests.ConnectTimeout as exc:
         log.warning("family graph unreachable: %s %s (ConnectTimeout after %ds)", method, path, _CONNECT_TIMEOUT_S)
         raise FamilyGraphError("Family Graph is not reachable - is it running?", 0, not_sent=True) from exc

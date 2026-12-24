@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Iterable
 
 from .config import CHUNK_OVERLAP_TOKENS, CHUNK_TOKENS
+from docanon.security.redact import safe_error
 from .logging_setup import get_logger
 
 log = get_logger("chunker")
@@ -29,7 +30,7 @@ def _encoder():
         import tiktoken
         _ENCODER = tiktoken.get_encoding("cl100k_base")
     except Exception as exc:  # tiktoken missing or model file unfetchable
-        log.warning("tiktoken unavailable, falling back to char heuristic: %s", exc)
+        log.warning("tiktoken unavailable, falling back to char heuristic: %s", safe_error(exc))
         _ENCODER = False
     return _ENCODER
 

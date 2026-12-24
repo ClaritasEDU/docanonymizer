@@ -7,6 +7,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from docanon.security.files import private_dir
+
 # Source tree root: the directory that contains `app/`, `templates/`, `static/`.
 # Always derived from this file's location - never overridable, so Flask can
 # always find templates/static even under tests with a custom DOCANON_ROOT.
@@ -45,6 +47,13 @@ LLM_STALL_TIMEOUT_S = _int("LLM_STALL_TIMEOUT_S", 180)
 OLLAMA_NUM_CTX = _int("OLLAMA_NUM_CTX", 8192)
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 GITHUB_API_URL = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+# Pushing outputs to GitHub is off. Git history is permanent, so a value that
+# slipped through could never be taken back. For synthetic data in development
+# only, and only when this is set to exactly "1".
+DEV_GITHUB_EXPORT = os.environ.get("DOCANON_DEV_GITHUB_EXPORT") == "1"
+# PEM file of the certificate authority that signed a LAN model server's or
+# Family Graph's certificate. Blank uses the public authorities.
+LAN_CA_FILE = os.environ.get("DOCANON_LAN_CA_FILE") or None
 # Family Graph (community identifiers for rosters). Two read timeouts, in
 # seconds (connecting always gives up after 5):
 #   FAMILYGRAPH_TIMEOUT_S         quick calls - health check, [ TEST ], id lookup.
@@ -55,8 +64,11 @@ FAMILYGRAPH_TIMEOUT_S = _int("FAMILYGRAPH_TIMEOUT_S", 10)
 FAMILYGRAPH_ROSTER_TIMEOUT_S = _int("FAMILYGRAPH_ROSTER_TIMEOUT_S", 600)
 
 UPLOADS_DIR = ROOT / "uploads"
-OUTPUT_DIR = ROOT / "output"
-KEYS_DIR = ROOT / "keys"
+STAGING_DIR = ROOT / "staging"       # being written or not yet verified - never served
+OUTPUT_DIR = ROOT / "output"         # approved: verified sanitized files only
+RESTORED_DIR = ROOT / "restored"     # real names back in - local use only
+KEYS_DIR = ROOT / "keys"             # encrypted key files
+VAULT_DIR = ROOT / "vault"           # vault key material and encrypted cases
 LOG_FILE = ROOT / "anonymizer.log"
 ENDPOINTS_FILE = ROOT / "endpoints.json"
 GITHUB_FILE = ROOT / "github.json"
@@ -65,5 +77,6 @@ TEMPLATES_DIR = SOURCE_ROOT / "templates"
 STATIC_DIR = SOURCE_ROOT / "static"
 
 # Ensure runtime dirs exist (cheap, idempotent).
-for _d in (UPLOADS_DIR, OUTPUT_DIR, KEYS_DIR):
-    _d.mkdir(parents=True, exist_ok=True)
+# 0700: they hold originals, results and keys.
+for _d in (UPLOADS_DIR, STAGING_DIR, OUTPUT_DIR, RESTORED_DIR, KEYS_DIR, VAULT_DIR):
+    private_dir(_d)

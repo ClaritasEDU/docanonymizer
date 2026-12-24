@@ -192,7 +192,7 @@ def _run_roster(c, data, name):
     r = c.post(f"/api/anonymize/{sid}/community/decide",
                json={"key": DECISION["key"], "action": "attach", "target": DECISION["target"]})
     assert r.status_code == 200 and r.get_json()["pending"] == 0
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})
     assert r.status_code == 200, r.get_json()
     return sid, _wait_results(c, sid)
 
@@ -248,13 +248,13 @@ def test_wrong_key_is_reported_plainly(fg):
 # ---------------------------------------------------------------------------
 
 def test_csv_roster_end_to_end(fg):
-    from app.config import KEYS_DIR, OUTPUT_DIR
+    from app.config import KEYS_DIR, OUTPUT_DIR, RESTORED_DIR
     c = _client()
     _connect(c, fg.url)
     sid, _ = _detect(c, _roster_csv(), "roster.csv")
 
     # Confirm is refused while a person still needs a decision.
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})
     assert r.status_code == 409 and "decision" in r.get_json()["error"]
     view = c.get(f"/api/anonymize/{sid}/community").get_json()
     review = [i for i in view["items"] if i["action"] == "review"]
@@ -268,7 +268,7 @@ def test_csv_roster_end_to_end(fg):
     assert bad.status_code == 400
     c.post(f"/api/anonymize/{sid}/community/decide",
            json={"key": DECISION["key"], "action": "attach", "target": DECISION["target"]})
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})
     assert r.status_code == 200
     res = _wait_results(c, sid)
     assert res["verify_result"]["passed"], res
@@ -299,7 +299,8 @@ def test_csv_roster_end_to_end(fg):
         assert not re.search(rf"\b{name}\b", body), name
     assert re.fullmatch(r"\[PERSON_[0-9A-F]{12}\]", rows[1][1])
 
-    key = json.loads((KEYS_DIR / res["key_filename"]).read_text())
+    from app.key_files import load_key_file
+    key = load_key_file(KEYS_DIR / res["key_filename"])
     assert key["identity_registry"][jane] == {"kind": "person", "display": "Jane Smith", "family": fam}
     assert key["identity_registry"][fam]["kind"] == "family"
     assert {"sheet": 0, "row": 1, "col": 0, "written": f"[{emma}]", "original": "Emma"} in key["identity_cells"]
@@ -315,13 +316,13 @@ def test_csv_roster_end_to_end(fg):
         "keys": json.dumps([res["key_filename"]]),
     }, content_type="multipart/form-data")
     assert r.status_code == 200, r.get_json()
-    restored = (OUTPUT_DIR / r.get_json()["output_filename"]).read_text(encoding="utf-8")
+    restored = (RESTORED_DIR / r.get_json()["output_filename"]).read_text(encoding="utf-8")
     assert list(csv.reader(restored.splitlines())) == [SHEET["headers"]] + SHEET["rows"]
 
 
 def test_xlsx_roster_end_to_end(fg):
     from openpyxl import Workbook, load_workbook
-    from app.config import KEYS_DIR, OUTPUT_DIR
+    from app.config import KEYS_DIR, OUTPUT_DIR, RESTORED_DIR
     wb = Workbook()
     ws = wb.active
     ws.title = "Roster"
@@ -345,7 +346,7 @@ def test_xlsx_roster_end_to_end(fg):
         "keys": json.dumps([res["key_filename"]]),
     }, content_type="multipart/form-data")
     assert r.status_code == 200, r.get_json()
-    ws3 = load_workbook(OUTPUT_DIR / r.get_json()["output_filename"]).active
+    ws3 = load_workbook(RESTORED_DIR / r.get_json()["output_filename"]).active
     got = [[("" if v is None else str(v)) for v in row] for row in ws3.iter_rows(values_only=True)]
     assert got == [SHEET["headers"]] + SHEET["rows"]
     assert ws3.max_column == len(SHEET["headers"]), "the appended column is gone"
@@ -375,25 +376,25 @@ def test_commit_that_finds_new_items_returns_to_review(fg):
     c.post(f"/api/anonymize/{sid}/community/decide",
            json={"key": DECISION["key"], "action": "attach", "target": DECISION["target"]})
     fg.mode = "always_refuse"
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})
     assert r.status_code == 409
     assert "new items" in r.get_json()["error"]
     assert c.get(f"/api/anonymize/{sid}/results").get_json()["scrub_steps"] == [], "nothing was scrubbed"
 
 
 def test_family_graph_down_blocks_until_the_operator_chooses(fg):
-    from app.config import OUTPUT_DIR
+    from app.config import OUTPUT_DIR, RESTORED_DIR
     c = _client()
     _connect(c, fg.url)
     fg.close()                                   # Family Graph goes away
     sid, _ = _detect(c, _roster_csv(), "roster.csv")
     view = c.get(f"/api/anonymize/{sid}/community").get_json()
     assert view["status"] == "error" and "not reachable" in view["error"]
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})
     assert r.status_code == 409 and "Family Graph unavailable" in r.get_json()["error"]
     # Explicitly continuing without community ids: the normal pipeline runs.
     assert c.post(f"/api/anonymize/{sid}/community/skip", json={"skip": True}).status_code == 200
-    assert c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []}).status_code == 200
+    assert c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []}).status_code == 200
     res = _wait_results(c, sid)
     assert res["verify_result"]["passed"]
     assert res["community"]["status"] == "skipped"
@@ -410,11 +411,11 @@ def test_scope_error_is_explained(fg):
 
 
 def test_keeping_names_as_original_skips_community_ids(fg):
-    from app.config import OUTPUT_DIR
+    from app.config import OUTPUT_DIR, RESTORED_DIR
     c = _client()
     _connect(c, fg.url)
     sid, _ = _detect(c, _roster_csv(), "roster.csv")
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": [], "deselected_types": ["PERSON"]})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": [], "deselected_types": ["PERSON"]})
     assert r.status_code == 200
     res = _wait_results(c, sid)
     assert res["community"]["status"] == "skipped"
@@ -495,23 +496,13 @@ def test_roster_calls_wait_long_and_quick_calls_do_not(fg, monkeypatch):
     health / [ TEST ] / lookup keep FAMILYGRAPH_TIMEOUT_S (10 s)."""
     from app import familygraph
     seen = []
-    real = familygraph._session
+    real = familygraph.LocalHTTP.request
 
-    class Spy:
-        def __init__(self):
-            self.s = real()
+    def spy(self, method, path, **kw):
+        seen.append((path.split("/")[-1], kw["timeout"]))
+        return real(self, method, path, **kw)
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            self.s.close()
-
-        def request(self, method, url, **kw):
-            seen.append((url.split("/api/", 1)[-1].split("/")[-1], kw["timeout"]))
-            return self.s.request(method, url, **kw)
-
-    monkeypatch.setattr(familygraph, "_session", Spy)
+    monkeypatch.setattr(familygraph.LocalHTTP, "request", spy)
     c = _client()
     _connect(c, fg.url)
     assert c.post("/api/familygraph/test").get_json() == {"status": "ok"}
@@ -551,7 +542,7 @@ def test_a_slow_plan_is_waited_for_and_shown_as_the_active_step(fg, monkeypatch)
 
 def test_a_plan_timeout_blocks_confirm_until_retry_or_opt_out(fg, monkeypatch):
     monkeypatch.setenv("FAMILYGRAPH_ROSTER_TIMEOUT_S", "1")       # before app.config is imported
-    from app.config import KEYS_DIR, OUTPUT_DIR
+    from app.config import KEYS_DIR, OUTPUT_DIR, RESTORED_DIR
     fg.delay["plan"] = 2.5
     c = _client()
     _connect(c, fg.url)
@@ -560,7 +551,7 @@ def test_a_plan_timeout_blocks_confirm_until_retry_or_opt_out(fg, monkeypatch):
     assert view["status"] == "error" and view["busy"] == ""
     assert "did not answer within 1 seconds" in view["error"] and "Nothing was written" in view["error"]
     # Never a silent fallback to per-value tokens.
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})
     assert r.status_code == 409 and "Family Graph unavailable" in r.get_json()["error"]
     res = c.get(f"/api/anonymize/{sid}/results").get_json()
     assert res["scrub_steps"] == [] and not res["scrub_started"] and res["verify_result"] is None
@@ -571,21 +562,21 @@ def test_a_plan_timeout_blocks_confirm_until_retry_or_opt_out(fg, monkeypatch):
     assert view["status"] == "ready" and view["pending"] == 1
     c.post(f"/api/anonymize/{sid}/community/decide",
            json={"key": DECISION["key"], "action": "attach", "target": DECISION["target"]})
-    assert c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []}).status_code == 200
+    assert c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []}).status_code == 200
     res = _wait_results(c, sid)
     assert res["verify_result"]["passed"] and res["community"]["status"] == "committed"
 
 
 def test_a_commit_timeout_leaves_no_partial_state(fg, monkeypatch):
     monkeypatch.setenv("FAMILYGRAPH_ROSTER_TIMEOUT_S", "1")       # before app.config is imported
-    from app.config import KEYS_DIR, LOG_FILE, OUTPUT_DIR
+    from app.config import KEYS_DIR, LOG_FILE, OUTPUT_DIR, RESTORED_DIR
     c = _client()
     _connect(c, fg.url)
     sid, _ = _detect(c, _roster_csv(), "roster.csv")
     c.post(f"/api/anonymize/{sid}/community/decide",
            json={"key": DECISION["key"], "action": "attach", "target": DECISION["target"]})
     fg.delay["commit"] = 2.5
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})
     assert r.status_code == 504
     body = r.get_json()
     assert "did not answer within 1 seconds" in body["error"] and "Nothing was scrubbed" in body["error"]
@@ -601,7 +592,7 @@ def test_a_commit_timeout_leaves_no_partial_state(fg, monkeypatch):
     assert "timed out" in LOG_FILE.read_text(encoding="utf-8")
     # The operator presses CONFIRM again once Family Graph is answering.
     fg.delay.clear()
-    assert c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []}).status_code == 200
+    assert c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []}).status_code == 200
     res = _wait_results(c, sid)
     assert res["verify_result"]["passed"] and res["community"]["status"] == "committed"
 
@@ -614,7 +605,7 @@ def test_one_family_graph_call_per_file_at_a_time(fg):
     sess = pipeline.get_session(sid)
     assert sess.lock.acquire(blocking=False)      # a commit or retry is running
     try:
-        r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})
+        r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})
         assert r.status_code == 409 and "still working" in r.get_json()["error"]
         assert r.get_json()["community"]["busy"] == "working"
         for path, payload in (("decide", {"key": DECISION["key"], "action": "create"}),
@@ -627,15 +618,15 @@ def test_one_family_graph_call_per_file_at_a_time(fg):
     _decide = c.post(f"/api/anonymize/{sid}/community/decide",
                      json={"key": DECISION["key"], "action": "attach", "target": DECISION["target"]})
     assert _decide.status_code == 200
-    assert c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []}).status_code == 200
+    assert c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []}).status_code == 200
     _wait_results(c, sid)
-    assert c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []}).status_code == 409
+    assert c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []}).status_code == 409
     assert len([x for x in fg.requests if x["path"].endswith("/commit")]) == 1
 
 
 def test_cancel_during_a_slow_commit_writes_nothing(fg, monkeypatch):
     monkeypatch.setenv("FAMILYGRAPH_ROSTER_TIMEOUT_S", "10")      # before app.config is imported
-    from app.config import KEYS_DIR, OUTPUT_DIR
+    from app.config import KEYS_DIR, OUTPUT_DIR, RESTORED_DIR
     c = _client()
     _connect(c, fg.url)
     sid, _ = _detect(c, _roster_csv(), "roster.csv")
@@ -645,7 +636,7 @@ def test_cancel_during_a_slow_commit_writes_nothing(fg, monkeypatch):
     out = {}
     c2 = c.application.test_client()
     t = threading.Thread(target=lambda: out.setdefault(
-        "r", c2.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})))
+        "r", c2.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})))
     t.start()
     for _ in range(100):
         if c.get(f"/api/anonymize/{sid}/results").get_json()["community_busy"] == "commit":
@@ -824,7 +815,7 @@ def test_same_person_in_two_slots_of_one_row(fg):
     operator picks the provisional candidate (new earlier in this file, no id
     yet): the decision carries the sheet ref, Family Graph gives both slots
     one id, and every layer handles one [I…] in two cells of a row."""
-    from app.config import KEYS_DIR, OUTPUT_DIR
+    from app.config import KEYS_DIR, OUTPUT_DIR, RESTORED_DIR
     fg.plan_body = _twin_result(False)
     fg.commit_body = _twin_result(True)
     fg.refused_body = {"error": "review_incomplete", "plan": _twin_result(False)}
@@ -845,7 +836,7 @@ def test_same_person_in_two_slots_of_one_row(fg):
         assert r.status_code == 200, (key, r.get_json())
     assert c.post(f"/api/anonymize/{sid}/community/decide",
                   json={"key": "0:0:1", "action": "attach", "target": SMITHS}).status_code == 400
-    assert c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []}).status_code == 200
+    assert c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []}).status_code == 200
     res = _wait_results(c, sid)
     assert res["verify_result"]["passed"], res
     commit_req = [x for x in fg.requests if x["path"].endswith("/commit")][-1]
@@ -863,7 +854,8 @@ def test_same_person_in_two_slots_of_one_row(fg):
     for name in ("Jane", "Emma", "Liam", "Ava", "Marie", "Smith", "Garcia"):
         assert not re.search(rf"\b{name}\b", body), name
 
-    key = json.loads((KEYS_DIR / res["key_filename"]).read_text())
+    from app.key_files import load_key_file
+    key = load_key_file(KEYS_DIR / res["key_filename"])
     assert key["identity_registry"][JANE] == {"kind": "person", "display": "Jane Smith", "family": SMITHS}
     assert len(key["identity_registry"]) == 7            # 5 people + 2 households, Jane once
     jane_cells = sorted((c_["row"], c_["col"]) for c_ in key["identity_cells"] if c_["written"] == f"[{JANE}]")
@@ -875,7 +867,7 @@ def test_same_person_in_two_slots_of_one_row(fg):
         "file": (io.BytesIO(out.read_bytes()), out.name), "keys": json.dumps([res["key_filename"]]),
     }, content_type="multipart/form-data")
     assert r.status_code == 200, r.get_json()
-    restored = (OUTPUT_DIR / r.get_json()["output_filename"]).read_text(encoding="utf-8")
+    restored = (RESTORED_DIR / r.get_json()["output_filename"]).read_text(encoding="utf-8")
     assert list(csv.reader(restored.splitlines())) == [TWIN_HEADERS] + TWIN_ROWS
     r = c.post("/api/unanonymize/text", json={"text": f"[{JANE}] is both parents; [{JANE.lower()}] again.",
                                               "keys": [res["key_filename"]]})
@@ -981,13 +973,14 @@ def _norm(text: str) -> str:
 def _doc_run(c, data, name):
     sid, _ = _detect(c, data, name, llm=DOC_LLM)
     view = c.get(f"/api/anonymize/{sid}/community").get_json()
-    assert c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []}).status_code == 200
+    assert c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []}).status_code == 200
     res = _wait_results(c, sid)
     assert res["verify_result"]["passed"], res
     assert res["community"] is None
     text = c.get(f"/api/anonymize/{sid}/text").get_json()["text"]
     from app.config import KEYS_DIR
-    key = json.loads((KEYS_DIR / res["key_filename"]).read_text())
+    from app.key_files import load_key_file
+    key = load_key_file(KEYS_DIR / res["key_filename"])
     return view, res, text, key
 
 
@@ -1016,7 +1009,7 @@ def test_documents_are_identical_with_family_graph_on_or_off(fg, name, make):
 
 
 def test_restoring_a_document_never_rewrites_16_hex_text(fg):
-    from app.config import OUTPUT_DIR
+    from app.config import OUTPUT_DIR, RESTORED_DIR
     c = _client()
     _connect(c, fg.url)
     _, res, _, _ = _doc_run(c, DOC_TEXT.encode(), "memo.txt")
@@ -1026,7 +1019,7 @@ def test_restoring_a_document_never_rewrites_16_hex_text(fg):
     }, content_type="multipart/form-data")
     assert r.status_code == 200, r.get_json()
     assert r.get_json()["report"]["unresolved"] == []
-    assert (OUTPUT_DIR / r.get_json()["output_filename"]).read_text(encoding="utf-8") == DOC_TEXT
+    assert (RESTORED_DIR / r.get_json()["output_filename"]).read_text(encoding="utf-8") == DOC_TEXT
 
 
 def test_community_grammar_only_with_an_identity_registry():
