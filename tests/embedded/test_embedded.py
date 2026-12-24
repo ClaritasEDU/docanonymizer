@@ -12,7 +12,7 @@ import pytest
 
 from benchmarks.corpus import ROSTER, corpus, letter
 from docanon import Anonymizer, DocAnonError, IsolatedReader, Limits, MemoryStore, RemoteReader
-from tests.core_helpers import StubModel, release
+from tests.core_helpers import StubModel, release, steady
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = StubModel([("Ava Lee", "PERSON")])
@@ -169,7 +169,7 @@ def test_the_receipt_has_no_personal_data():
     data, man = release(a, c, d)
     text = json.dumps(a.receipt(c))
     assert man["digest"] in text and "roster-Lee" not in text
-    assert not any(v in text for v in ("Ava", "Lee", "00123", "local\""))
+    assert not any(v in steady(text) for v in ("Ava", "Lee", "00123", "local\""))
 
 
 def test_the_stable_surface_exists():

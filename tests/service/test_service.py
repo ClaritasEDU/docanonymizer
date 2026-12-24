@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from docanon.service import auth
+from tests.core_helpers import steady
 from tests.service.helpers import PW, ROSTER, Client, make
 
 
@@ -249,7 +250,7 @@ def test_logs_and_disk_hold_no_personal_data(tmp_path, app, ann):
     text = f.read_text()
     assert "approved" in text and "[engine]" in text
     for v in ("Ava", "Lee", "example.com", "00123", "roster", PW, "PERSON_"):
-        assert v not in text, v
+        assert v not in steady(text), v
     for p in (tmp_path / "data").rglob("*"):
         assert not p.is_file() or b"Ava Lee" not in p.read_bytes()
 

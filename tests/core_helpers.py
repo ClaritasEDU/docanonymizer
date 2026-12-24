@@ -1,5 +1,12 @@
 """Helpers for core tests. No Flask, no network, no app config."""
 import json
+import re
+
+
+def steady(text: str) -> str:
+    """Without random codes, digests and signatures, which can hold any three
+    letters or digits by chance. Look for leaks in what is left."""
+    return re.sub(r"[0-9A-Fa-f]{16,}|[A-Za-z0-9+/=]{40,}", "", text)
 
 
 class StubModel:

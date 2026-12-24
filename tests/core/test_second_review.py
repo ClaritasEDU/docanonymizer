@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from tests.core_helpers import engine, release
+from tests.core_helpers import engine, release, steady
 
 T = re.compile(r"\[([A-Z]+)_([0-9A-F]{32})\]")
 
@@ -56,14 +56,14 @@ def test_1_titles_down_the_side():
         r, bl = out(e, c, d)
         got = " ".join(bl.values())
         assert r["state"] == "READY FOR APPROVED AI", r["issues"]
-        assert len(bl) == 5 and not re.search("Ava|48213|2014|bluebird|Keppra", got)
+        assert len(bl) == 5 and not re.search("Ava|48213|2014|bluebird|Keppra", steady(got))
         assert e.review(c)["people"][0]["mentions"][0]["evidence"]["id_number"] == ["48213"]
 
 
 def test_1_side_titles_in_pairs_and_for_two_people():
     pairs = [["Name", "Ava Lee", "DOB", "03/02/2014"], ["Student ID", "48213", "Homeroom", "12"]]
     e, c, d = run(docx_table(pairs), "p.docx")
-    assert not re.search("Ava|48213|2014", " ".join(x for x in out(e, c, d)[1].values())) and len(out(e, c, d)[1]) == 3
+    assert not re.search("Ava|48213|2014", steady(" ".join(out(e, c, d)[1].values()))) and len(out(e, c, d)[1]) == 3
     two = [["Name", "Ava Lee", "Noah Kim"], ["Student ID", "48213", "48999"], ["DOB", "03/02/2014", "07/09/2014"]]
     e, c, d = run(docx_table(two), "t.docx")
     assert sorted(p["mentions"][0]["evidence"]["id_number"][0] for p in e.review(c)["people"]) == ["48213", "48999"]
@@ -77,7 +77,7 @@ def test_1_a_list_of_contacts_is_still_a_table():
 
 def test_1_labelled_lines():
     e, c, d = run("Parent: Zyanya Quetzalli\nMedication: Keppra\nLocal ID: 48213\n", "a.txt")
-    assert not re.search("Zyanya|Quetz|Keppra|48213", " ".join(out(e, c, d)[1].values())) and len(out(e, c, d)[1]) == 3
+    assert not re.search("Zyanya|Quetz|Keppra|48213", steady(" ".join(out(e, c, d)[1].values()))) and len(out(e, c, d)[1]) == 3
 
 
 def test_2_sorted_rows_get_their_own_values_back():
@@ -131,7 +131,7 @@ def test_5_sideways_pdf_text(matrix):
     e, c, d = run(pdf("BT /F1 12 Tf 60 700 Td (Quarterly summary of the reading program for all readers) Tj ET "
                       f"BT /F1 12 Tf {matrix} Tm (Parent: Zyanya Quetzalli, phone 512-555-0101) Tj ET"), "r.pdf")
     got = " ".join(out(e, c, d)[1].values())
-    assert "[PERSON_" in got and "[PHONE_" in got and not re.search("Zyanya|illaz|555", got)
+    assert "[PERSON_" in got and "[PHONE_" in got and not re.search("Zyanya|illaz|555", steady(got))
 
 
 def test_6_other_spellings_of_known_names():

@@ -10,6 +10,7 @@ from docanon.connectors.receiver import Receiver, verify_envelope
 from docanon.core.errors import DocAnonError
 from docanon.service import auth
 from examples.mock_receiver import make_server
+from tests.core_helpers import steady
 from tests.service.helpers import Client, make
 
 SECRET = "r" * 40
@@ -72,8 +73,10 @@ def test_push_delivers_exact_bytes_once_and_survives_an_outage(tmp_path):
     env, data = srv2.files[0]
     assert data == c.ok("GET", f"/v1/releases/{man['artifact_id']}/artifact")
     seen = json.dumps(env) + data.decode()
-    for v in ("Ava", "Lee", "00123", "example.com", "roster", cid, c.ok("GET", f"/v1/cases/{cid}")["documents"][0]["id"]):
+    for v in (cid, c.ok("GET", f"/v1/cases/{cid}")["documents"][0]["id"]):
         assert v not in seen
+    for v in ("Ava", "Lee", "00123", "example.com", "roster"):
+        assert v not in steady(seen)
     srv2.shutdown()
 
 
@@ -180,7 +183,7 @@ def test_an_outside_question_carries_only_approved_content(tmp_path):
         return c.wait(r.json["job"]) if r.status_code == 202 else r.json
     token = "[PERSON_" + c.ok("GET", f"/v1/releases/{man['artifact_id']}/artifact").decode("utf-8-sig").split("[PERSON_")[1][:32] + "]"
     assert ask(f"How did {token} do?")["result"]["answer"] == "[PERSON_X] did best"
-    sent = Fake.prompts[0]
+    sent = steady(Fake.prompts[0])
     assert "91" in sent and "Lee" not in sent and "00123" not in sent
     for q in ("How did Ava Lee do?", "How did Ava do?", "Write to mia@example.com", "Student 00123?", "Call 512-555-0101"):
         assert ask(q)["error"]["code"] == "question_not_clean", q

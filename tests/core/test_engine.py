@@ -14,7 +14,7 @@ from docanon.core.access import Actor
 from docanon.core.errors import (Cancelled, DocAnonError, ModelError, NotAuthorized, NotFound, ReleaseBlocked,
                                  VaultError)
 from docanon.core.release import verify_release
-from tests.core_helpers import StubModel, engine, release
+from tests.core_helpers import StubModel, engine, release, steady
 
 PASS = "correct horse battery"
 TOK = re.compile(r"\[([A-Z]+)_([0-9A-F]{32})\]")
@@ -136,7 +136,7 @@ def test_the_manifest_is_signed_and_holds_no_personal_data():
     data, man = release(e, cid, did)
     verify_release(man, data, e.public_key())
     text = json.dumps(man)
-    assert not any(v in text for v in ("Ava", "Lee", "roster", cid, did, "00123")) and not TOK.search(text)
+    assert cid not in text and did not in text and not any(v in steady(text) for v in ("Ava", "Lee", "roster", "00123")) and not TOK.search(text)
     for bad, code in (({**man, "expires_at": "2099-01-01T00:00:00Z"}, "bad_signature"), ({**man, "schema": "docanon-release/9"}, "incompatible_schema")):
         with pytest.raises(DocAnonError) as x:
             verify_release(bad, data, e.public_key())
