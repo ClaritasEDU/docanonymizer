@@ -1,0 +1,6 @@
+*
+!docanon
+!pyproject.toml
+!README.md
+!requirements/service.lock
+**/__pycache__

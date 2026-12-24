@@ -1,0 +1,9 @@
+# One-off: download a model into the volume, then delete this again.
+#   kubectl apply -k deploy/k8s/model-load
+#   kubectl -n docanon wait --for=condition=complete job/model-load --timeout=30m
+#   kubectl delete -k deploy/k8s/model-load
+# It is the only pod with a way out, and it never sees a document.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: docanon
+resources: [job.yaml]

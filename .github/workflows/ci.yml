@@ -1,0 +1,82 @@
+# Tests and builds only. Nothing here publishes an image or deploys.
+name: ci
+on:
+  pull_request:
+  push: { branches: [main] }
+permissions: { contents: read }
+concurrency: { group: "ci-${{ github.ref }}", cancel-in-progress: true }
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, python: "3.11" }
+          - { os: ubuntu-24.04, python: "3.13" }
+          - { os: ubuntu-24.04-arm, python: "3.13" }
+          - { os: macos-15, python: "3.13" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with: { python-version: "${{ matrix.python }}" }
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-spa libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui
+      - if: runner.os == 'macOS'
+        run: brew install tesseract
+      - run: pip install --require-hashes -r requirements/dev.lock
+      - run: python -m pytest -q -n auto -rs
+
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with: { python-version: "3.13" }
+      - run: pip install --require-hashes -r requirements/dev.lock
+      - run: ruff check .
+      - run: for f in static/app.js docanon/service/static/workspace.js tests/ui/workspace.js; do node --check "$f"; done
+      - name: The browser never loads anything from outside
+        run: "! grep -nE '(src|href)=\"(https?:)?//' templates/*.html docanon/service/static/*.html"
+      - name: Secrets in any commit
+        run: docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.24.0 git /repo --redact --no-banner
+
+  # Kept on its own so that a published weakness with no fix yet is visible
+  # and never waved through. IMPLEMENTATION-STATUS.md explains any open one.
+  known-vulnerabilities:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with: { python-version: "3.13" }
+      - run: pip install --require-hashes -r requirements/dev.lock
+      - run: pip-audit -r requirements/service.lock --disable-pip
+      - run: pip-audit -r requirements/desktop.lock --disable-pip
+
+  image:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: docker build -t docanon:ci .
+      - name: Read, scan, check and write inside the locked-down image
+        run: >
+          docker run --rm --network none --read-only --tmpfs /tmp:size=2g --tmpfs /data --cap-drop ALL
+          --security-opt no-new-privileges -v "$PWD:/repo:ro" -w /repo docanon:ci python -m deploy.tests.image
+      - name: List what is in the image
+        run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock anchore/syft:v1.18.1 docanon:ci -o spdx-json > sbom-${{ matrix.arch }}.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: "sbom-${{ matrix.arch }}", path: "sbom-${{ matrix.arch }}.json" }

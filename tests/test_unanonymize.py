@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 
 
 def test_unanonymize_text_roundtrip(tmp_path):

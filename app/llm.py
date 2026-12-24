@@ -27,6 +27,11 @@ from typing import Optional
 
 import requests
 
+from docanon.core.errors import ModelError
+from docanon.security.netguard import refuse_forwarding
+
+from docanon.core.errors import DocAnonError
+
 from . import endpoints as endpoints_mod
 from .config import LLM_STALL_TIMEOUT_S, OLLAMA_NUM_CTX
 from .logging_setup import get_logger
@@ -36,7 +41,7 @@ log = get_logger("llm")
 _CONNECT_TIMEOUT = 10
 
 
-class LLMError(RuntimeError):
+class LLMError(DocAnonError, RuntimeError):
     """Raised when the active LLM endpoint returns an error or is unreachable."""
 
 
@@ -59,18 +64,12 @@ def llm_call(prompt: str, endpoint: Optional[dict] = None, timeout: Optional[int
     if not base or not model:
         raise LLMError("endpoint missing base_url or model")
 
-    if not endpoints_mod.is_local_url(base):
-        # Loud, every call - the privacy mandate says local-only, and this is
-        # the last checkpoint before document text goes on the wire.
-        log.warning("NON-LOCAL LLM endpoint in use: nickname=%s - document "
-                    "text is leaving this machine", ep.get("nickname"))
-
     stall = timeout or LLM_STALL_TIMEOUT_S
     started = time.monotonic()
     if style == "ollama":
-        text, reason = _call_ollama(base, model, prompt, stall, schema)
+        text, reason = _call_ollama(ep, model, prompt, stall, schema)
     elif style == "openai":
-        text, reason = _call_openai(base, model, prompt, stall)
+        text, reason = _call_openai(ep, model, prompt, stall)
     else:
         raise LLMError(f"unsupported api_style: {style}")
 
@@ -84,27 +83,48 @@ def llm_call(prompt: str, endpoint: Optional[dict] = None, timeout: Optional[int
     return text
 
 
-def _post_stream(url: str, body: dict, stall: int) -> requests.Response:
+def _post_stream(ep: dict, path: str, body: dict, stall: int) -> requests.Response:
+    # Local or enrolled LAN server only, address checked and pinned on every
+    # call, no redirects, no proxies. Raises EgressDenied before connecting.
     try:
-        resp = requests.post(url, json=body, stream=True, timeout=(_CONNECT_TIMEOUT, stall))
+        http = endpoints_mod.client(ep)
+        refuse_forwarding(http, body.get("model") or "", ollama=path == "/api/generate")
+        resp = http.request("POST", path, json=body, stream=True,
+                                                timeout=(_CONNECT_TIMEOUT, stall))
+    except ModelError as exc:
+        raise LLMError(str(exc)) from None
     except requests.RequestException as exc:
         raise LLMError(f"request failed: {type(exc).__name__}") from exc
     return resp
 
 
 def _error_detail(resp: requests.Response) -> str:
+    """What went wrong, in our words. A model server can echo the prompt - the
+    document - in its error, so its text is never shown or logged."""
     try:
         detail = resp.json().get("error")
         if isinstance(detail, dict):
             detail = detail.get("message")
-        return str(detail or "")[:200]
+        return _known_problem(str(detail or ""))
     except (ValueError, AttributeError):
         return ""
 
 
-def _call_ollama(base: str, model: str, prompt: str, stall: int,
+def _known_problem(detail: str) -> str:
+    d = detail.lower()
+    for words, ours in ((("not found", "pull"), "the model is not installed on that server"),
+                        (("not found", "model"), "the model is not installed on that server"),
+                        (("memory",), "the server ran out of memory"),
+                        (("format",), "structured output is not supported"),
+                        (("context",), "the text is longer than the model's context")):
+        if all(w in d for w in words):
+            return ours
+    return "the server reported an error" if d else ""
+
+
+def _call_ollama(ep: dict, model: str, prompt: str, stall: int,
                  schema: Optional[dict]) -> tuple[str, Optional[str]]:
-    url = f"{base}/api/generate"
+    url = "/api/generate"
     body = {
         "model": model,
         "prompt": prompt,
@@ -113,13 +133,13 @@ def _call_ollama(base: str, model: str, prompt: str, stall: int,
     }
     if schema is not None:
         body["format"] = schema
-    resp = _post_stream(url, body, stall)
+    resp = _post_stream(ep, url, body, stall)
     if resp.status_code == 400 and schema is not None:
         # Older Ollama builds don't accept a JSON-schema "format".
         log.warning("ollama rejected structured output (%s) - retrying without schema",
                     _error_detail(resp) or "http 400")
         body.pop("format")
-        resp = _post_stream(url, body, stall)
+        resp = _post_stream(ep, url, body, stall)
     if resp.status_code != 200:
         raise LLMError(f"ollama http {resp.status_code} {_error_detail(resp)}".strip())
     parts: list[str] = []
@@ -133,7 +153,7 @@ def _call_ollama(base: str, model: str, prompt: str, stall: int,
             except ValueError as exc:
                 raise LLMError("ollama: malformed stream line") from exc
             if obj.get("error"):
-                raise LLMError(f"ollama: {str(obj['error'])[:200]}")
+                raise LLMError(f"ollama: {_known_problem(str(obj['error']))}")
             parts.append(obj.get("response") or "")
             if obj.get("done"):
                 reason = obj.get("done_reason")
@@ -147,19 +167,20 @@ def _call_ollama(base: str, model: str, prompt: str, stall: int,
     return "".join(parts), reason
 
 
-def _call_openai(base: str, model: str, prompt: str, stall: int) -> tuple[str, Optional[str]]:
-    url = f"{base}/v1/chat/completions"
+def _call_openai(ep: dict, model: str, prompt: str, stall: int) -> tuple[str, Optional[str]]:
+    url = "/v1/chat/completions"
     body = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0,
         "stream": True,
     }
-    resp = _post_stream(url, body, stall)
+    resp = _post_stream(ep, url, body, stall)
     if resp.status_code != 200:
         raise LLMError(f"openai http {resp.status_code} {_error_detail(resp)}".strip())
     parts: list[str] = []
     reason: Optional[str] = None
+    finished = False
     try:
         for raw in resp.iter_lines():
             if not raw:
@@ -169,6 +190,7 @@ def _call_openai(base: str, model: str, prompt: str, stall: int) -> tuple[str, O
                 continue
             data = line[5:].strip()
             if data == "[DONE]":
+                finished = True
                 break
             try:
                 obj = json.loads(data)
@@ -179,6 +201,10 @@ def _call_openai(base: str, model: str, prompt: str, stall: int) -> tuple[str, O
             reason = choice.get("finish_reason") or reason
         if reason is None and not parts:
             raise LLMError("openai: empty response")
+        if reason is None and not finished:
+            # No finish_reason and no [DONE]: the connection ended mid-answer.
+            # Half an answer must never read as "that is all the PII there is".
+            raise LLMError("openai: stream ended before the answer finished")
     except requests.RequestException as exc:
         raise LLMError(f"openai stalled: no output for {stall}s ({type(exc).__name__})") from exc
     finally:

@@ -1,0 +1,8 @@
+{
+  "bind": "0.0.0.0:8095",
+  "audience": "outside-ai",
+  "public_key": "THE public_key VALUE FROM https://YOUR-HOST/v1/public-key",
+  "secret_file": "/run/secrets/outbound_secret",
+  "provider": { "url": "https://api.provider.example", "path": "/v1/chat/completions", "model": "MODEL NAME", "key_file": "/run/secrets/provider_key", "max_chars": 200000 },
+  "terms_reviewed": ""
+}

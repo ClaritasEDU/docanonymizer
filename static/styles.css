@@ -152,6 +152,7 @@ select {
   background: var(--accent-bg); color: var(--accent-fg);
   white-space: nowrap;
 }
+a.btn { display: inline-flex; align-items: center; text-decoration: none; }
 .btn.sm { height: 32px; padding: 0 10px; font-size: 12px; }
 .btn.block { width: 100%; }
 .btn.secondary {
@@ -477,3 +478,10 @@ label.btn { user-select: none; }
 .right { text-align: right; }
 
 a { color: var(--accent); }
+
+/* Header buttons, dialogs, findings */
+.app-header .grow { flex: 1; }
+dialog.panel { max-width: 560px; width: calc(100vw - 32px); margin: auto; color: var(--text-primary); }
+dialog.panel::backdrop { background: rgba(0, 0, 0, 0.7); }
+dialog.panel h3, dialog.panel .sub, dialog.panel .errline, #pass-repeat { grid-column: 1 / -1; }
+#findings select { max-width: 100%; }

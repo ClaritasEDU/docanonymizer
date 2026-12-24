@@ -1,0 +1,117 @@
+# One private server (NVIDIA DGX Spark or any arm64 / amd64 Linux machine).
+# Read docs/DEPLOY.md first. Only the TLS proxy has a published port, and only
+# on the address in DOCANON_LISTEN. The other containers have no way out.
+name: docanon
+
+x-locked: &locked
+  image: ${DOCANON_IMAGE:-docanon:2.0.0}
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
+
+services:
+  proxy:
+    image: ${CADDY_IMAGE:-caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0}
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    environment:
+      DOCANON_HOST: ${DOCANON_HOST:?set the private host name in .env}
+    ports: ["${DOCANON_LISTEN:?set the LAN or VPN address of this server in .env}:443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${DOCANON_TLS_DIR:-./tls}:/tls:ro
+    tmpfs: [/data, /config]
+    networks:
+      front: {}
+      edge: { ipv4_address: 172.30.10.2 }
+    depends_on: { service: { condition: service_healthy } }
+    mem_limit: 256m
+    pids_limit: 200
+
+  service:
+    <<: *locked
+    command: [docanon-service]
+    environment:
+      DOCANON_BIND: 0.0.0.0:8080
+      DOCANON_ALLOWED_HOSTS: ${DOCANON_HOST}
+      DOCANON_TRUSTED_PROXIES: 172.30.10.2/32
+      DOCANON_VAULT_KEY_FILE: /run/secrets/vault_key
+      DOCANON_PARSER_URL: http://parser:8090
+      DOCANON_PARSER_SECRET_FILE: /run/secrets/parser_secret
+      DOCANON_MODEL_URL: ${DOCANON_MODEL_URL:-http://model:11434}
+      DOCANON_MODEL_NAME: ${DOCANON_MODEL_NAME:?set the local model name in .env}
+      DOCANON_MODEL_STYLE: ${DOCANON_MODEL_STYLE:-ollama}
+      DOCANON_TRUSTED_INTERNAL: parser:8090,model:11434
+      DOCANON_WORKERS: ${DOCANON_WORKERS:-2}
+    secrets: [vault_key, parser_secret]
+    volumes: ["cases:/data"]
+    tmpfs: ["/tmp:size=1g,mode=1777,noexec,nosuid,nodev"]
+    networks: [edge, inside]
+    mem_limit: ${DOCANON_SERVICE_MEMORY:-4g}
+    cpus: ${DOCANON_SERVICE_CPUS:-2}
+    pids_limit: 400
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/healthz', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  parser:
+    <<: *locked
+    command: [docanon-parser]
+    environment:
+      DOCANON_PARSER_SECRET_FILE: /run/secrets/parser_secret
+      DOCANON_PARSER_JOBS: ${DOCANON_WORKERS:-2}
+      DOCANON_OCR_LANG: ${DOCANON_OCR_LANG:-eng}
+      OMP_THREAD_LIMIT: "2"
+    secrets: [parser_secret]
+    tmpfs: ["/tmp:size=3g,mode=1777,noexec,nosuid,nodev"]
+    networks: [inside]
+    mem_limit: ${DOCANON_PARSER_MEMORY:-10g}
+    cpus: ${DOCANON_PARSER_CPUS:-4}
+    pids_limit: 400
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request as u; u.urlopen('http://127.0.0.1:8090/health', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # Skip this one with `--scale model=0` and DOCANON_MODEL_URL when a model
+  # server is already running. Load models into the volume beforehand: this
+  # container cannot download anything.
+  model:
+    image: ${OLLAMA_IMAGE:-ollama/ollama@sha256:d77166071334b4e4f1047054cbf9492e444b2d34dcd4b4dea571ef3aeeed896d}
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    environment: { OLLAMA_NOPRUNE: "1", OLLAMA_NOHISTORY: "1", OLLAMA_NO_CLOUD: "1", OLLAMA_KEEP_ALIVE: "5m", OLLAMA_NUM_PARALLEL: "1", OLLAMA_MAX_LOADED_MODELS: "1", OLLAMA_MODELS: /models, HOME: /tmp }
+    volumes: ["models:/models:ro"]      # read-only: no prompt can be cached between restarts
+    tmpfs: [/tmp]
+    networks: [inside]
+    mem_limit: ${DOCANON_MODEL_MEMORY:-48g}
+    logging: { driver: none }
+
+networks:
+  front: {}
+  edge:
+    internal: true
+    ipam: { config: [{ subnet: 172.30.10.0/28, ip_range: 172.30.10.8/29 }] }
+  inside:
+    internal: true
+
+volumes:
+  cases: {}
+  models: {}
+
+secrets:
+  vault_key: { file: "${DOCANON_SECRETS_DIR:?set the folder that holds vault.key and parser.secret in .env}/vault.key" }
+  parser_secret: { file: "${DOCANON_SECRETS_DIR}/parser.secret" }

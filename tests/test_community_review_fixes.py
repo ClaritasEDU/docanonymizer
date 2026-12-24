@@ -21,7 +21,7 @@ import socket
 import pytest
 
 import tests.test_community_flow_fixes as flow
-from tests.test_community import API_KEY, DECISION, _client, _detect
+from tests.test_community import API_KEY, DECISION, _client
 from tests.test_community_core_fixes import _grid, _person, _session
 from tests.test_community_flow_fixes import ATTACH, _decided, ifg  # noqa: F401 (fixture)
 
@@ -129,7 +129,7 @@ def test_a_kept_name_in_a_couple_cell_is_not_deleted():
     from app import pipeline
     pipeline.confirm_and_scrub(sess, deselected=["John Smith"])
     assert sess.error is None, sess.error
-    assert sess.verify_result and sess.verify_result["passed"], sess.verify_result
+    assert sess.verify_result and sess.verify_result["passed"], sess.findings
     got = _grid(sess.output_path)
     assert "John" in got[1][0], "the operator kept John: his text stays"
     assert "Mary" not in got[1][0] and "[PERSON_" in got[1][0], "Mary still gets the normal token"
@@ -143,7 +143,7 @@ def test_a_kept_name_in_a_couple_cell_is_not_deleted():
 def _freeze(c, ifg):
     sid = _decided(c, ifg)
     ifg.delay["commit"] = 2.5                    # written, then answered too late
-    assert c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []}).status_code == 504
+    assert c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []}).status_code == 504
     ifg.delay.clear()
     assert ifg.writes == 1
     return sid
@@ -155,14 +155,14 @@ def test_a_resend_under_changed_settings_is_not_sent_and_stays_frozen(ifg, monke
     sid = _freeze(c, ifg)
     r = c.post("/api/familygraph", json={"base_url": ifg.url, "api_key": "sk_rotated_key_0123456789abcdef"})
     assert r.status_code == 200
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})
     assert r.status_code == 502
     assert "changed" in r.get_json()["error"] and "upload it again" in r.get_json()["error"]
     assert r.get_json()["community"]["status"] == "commit_unknown"
     assert len(ifg.commits()) == 1, "nothing went out under the new key"
     # Put the original key back: the same request replays.
     assert c.post("/api/familygraph", json={"base_url": ifg.url, "api_key": API_KEY}).status_code == 200
-    assert c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []}).status_code == 200
+    assert c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []}).status_code == 200
     assert ifg.writes == 1
 
 
@@ -177,7 +177,7 @@ def test_a_resend_refused_with_stale_decisions_stays_frozen(ifg, monkeypatch):
     refused = copy.deepcopy(flow.REFUSED)
     refused["plan"]["stale_decisions"] = [DECISION["key"]]
     monkeypatch.setattr(flow, "REFUSED", refused)
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})
     assert r.status_code == 502
     assert "already written" in r.get_json()["error"]
     assert r.get_json()["community"]["status"] == "commit_unknown"
@@ -203,7 +203,7 @@ def test_family_graph_cleared_before_confirm_does_not_freeze(ifg):
     c = _client()
     sid = _decided(c, ifg)
     assert c.delete("/api/familygraph").status_code == 204
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})
     assert r.status_code == 502
     assert r.get_json()["community"]["status"] == "ready"
     assert "may have written" not in r.get_json()["error"]
@@ -225,7 +225,7 @@ def test_connection_refused_is_not_sent(ifg, monkeypatch):
     stored = familygraph.settings()
     monkeypatch.setattr(familygraph, "_read",
                         lambda: {**stored, "base_url": f"http://127.0.0.1:{_closed_port()}"})
-    r = c.post(f"/api/anonymize/{sid}/confirm", json={"deselected": []})
+    r = c.post(f"/api/anonymize/{sid}/confirm", json={"approve_family_graph_write": True, "deselected": []})
     assert r.status_code == 502
     assert r.get_json()["community"]["status"] == "ready"
     with pytest.raises(familygraph.FamilyGraphError) as ei:

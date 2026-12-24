@@ -764,4 +764,34 @@ FAMILYGRAPH_ROSTER_TIMEOUT_S=600   # roster plan and commit (large rosters are s
 
 ---
 
+## Appendix B. Version 2 (2026-12-24)
+
+This appendix wins where it differs from anything above. The governing document is `2026-12-24-docanonymizer-code-review-and-roadmap.md`.
+
+**What it is now (changes 1, 2 and 8).** One core that runs as a desktop app, as a private server for a small team, or inside another product. Networked use, encrypted keys and scans are no longer out of scope.
+
+**Cases (adds to 4).** A case holds files that belong together. A person has one code across a case and a different one in every other case. Codes in a case are `[TYPE_` plus 32 hex characters. The ANONYMIZE tab keeps the 12-character codes of 5.1.
+
+**Who is who (changes 4.3).** A name alone never joins two people. The same issued ID, or two independent kinds of evidence with nothing against them, does. A name with several candidates, a first name alone, the same bare name on two rows, and "John Smith" beside "John Smith Jr." become questions. A reviewer can answer same, different or unknown, and undo it. Unknown gives a code of its own.
+
+**Output (changes 5.6 and 5.9).** Every file is written new from what was read. Nothing is copied from the source package, so unknown parts cannot come along. What was left out is listed.
+
+**Final check (changes 5.10).** The finished file is opened again. States are BLOCKED, REVIEW REQUIRED and READY FOR APPROVED AI. Findings are masked or accepted with a reason. There are no silent warnings.
+
+**Approval.** Covers one digest. Any change to the case makes it void. Download, copy, handoff and outside analysis all take only approved bytes and check them on every read.
+
+**Restore (changes 5.8).** Only inside the case, only for people allowed to. Values released in a short form, such as a birth year, go back only beside the codes they left with. The AI's file is untrusted. It is rebuilt when it holds formulas, fields or links that could send a name away.
+
+**Keys (changes 5.7 and 6.1).** Encrypted with AES-256-GCM. The key is in the system keychain, a mounted secret or a passphrase.
+
+**Network (changes 6.2).** Addresses are resolved, checked and pinned for each connection. Redirects and proxies are refused. Another machine needs https. A model that runs in a cloud is refused.
+
+**Access (changes 7.3).** The desktop app needs its launch link. The server has accounts, roles, sharing of single cases, and tokens for programs that can do nothing but collect what was approved for them.
+
+**GitHub push (removes 4.10 from normal use).** A development switch, for made-up files only.
+
+**Not built.** Email and zip files, HEIC pictures, a direct Google connection, single sign-on, more than one server at a time.
+
+---
+
 *Built to run on Mac. All paths should default to `~/doc-anonymizer/` and use Mac conventions.*

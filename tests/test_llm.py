@@ -22,6 +22,11 @@ class _Server:
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path == "/api/show":        # "is this model local?", asked before any text is sent
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                    return
                 outer.requests.append((self.path, body))
                 handler_fn(self, body)
 

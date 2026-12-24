@@ -20,12 +20,19 @@ import csv
 import io
 import re
 import shutil
-import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from docanon.core.errors import DocAnonError
+
+from docanon.formats import convert, ocr
+from docanon.formats.limits import Limits, check_file
+from docanon.formats.read import _decode, read
+from docanon.formats.rtf import rtf_text
+
+from .config import MAX_UPLOAD_BYTES
 from .logging_setup import get_logger
 
 log = get_logger("extractor")
@@ -37,24 +44,30 @@ log = get_logger("extractor")
 
 # Map suffix (lowercase, no dot) -> output file extension and human note.
 OUTPUT_NOTES: dict[str, tuple[str, str]] = {
-    "pdf":  (".txt",  "text only - PDF rebuild not supported in v1"),
-    "xlsx": (".xlsx", "formatting preserved"),
-    "xls":  (".xlsx", "formatting preserved (converted to xlsx)"),
+    "pdf":  (".txt",  "text only, scanned pages read with local OCR"),
+    "xlsx": (".xlsx", "values and basic formatting, rebuilt as a new file"),
+    "xls":  (".xlsx", "values and basic formatting, rebuilt as a new file (converted to xlsx)"),
     "csv":  (".csv",  "format preserved"),
-    "docx": (".docx", "formatting preserved"),
-    "doc":  (".docx", "formatting preserved (converted to docx)"),
-    "pptx": (".txt",  "text only - PPTX rebuild not supported in v1"),
-    "ppt":  (".txt",  "text only - PPTX rebuild not supported in v1"),
-    "odt":  (".docx", "formatting preserved (converted to docx)"),
-    "ods":  (".xlsx", "formatting preserved (converted to xlsx)"),
+    "docx": (".docx", "values and basic formatting, rebuilt as a new file"),
+    "doc":  (".docx", "values and basic formatting, rebuilt as a new file (converted to docx)"),
+    "pptx": (".txt",  "text only"),
+    "ppt":  (".txt",  "text only"),
+    "odt":  (".docx", "values and basic formatting, rebuilt as a new file (converted to docx)"),
+    "ods":  (".xlsx", "values and basic formatting, rebuilt as a new file (converted to xlsx)"),
     "odp":  (".txt",  "text only (converted via libreoffice)"),
     "txt":  (".txt",  "format preserved"),
     "md":   (".md",   "format preserved"),
     "rtf":  (".txt",  "text only"),
     "html": (".txt",  "text only"),
     "htm":  (".txt",  "text only"),
+    "png":  (".txt",  "text only (local OCR)"),
+    "jpg":  (".txt",  "text only (local OCR)"),
+    "jpeg": (".txt",  "text only (local OCR)"),
+    "tif":  (".txt",  "text only (local OCR)"),
+    "tiff": (".txt",  "text only (local OCR)"),
 }
 
+IMAGES = ("png", "jpg", "jpeg", "tif", "tiff")
 SUPPORTED = set(OUTPUT_NOTES)
 
 
@@ -75,7 +88,7 @@ class ExtractResult:
     payload: dict = field(default_factory=dict)
 
 
-class ExtractError(RuntimeError):
+class ExtractError(DocAnonError, RuntimeError):
     pass
 
 
@@ -89,6 +102,11 @@ def extract(path: Path) -> ExtractResult:
         raise ExtractError(f"unsupported file type: .{suffix}")
     out_ext, note = OUTPUT_NOTES[suffix]
 
+    # What the file really is, before any parser sees it: type, size, archive
+    # limits, encryption, document type declarations.
+    limits = Limits(max_bytes=MAX_UPLOAD_BYTES)
+    check_file(path, suffix, limits)
+
     # Convert legacy / OpenDocument formats to a primary format first.
     work = path
     if suffix in ("doc", "odt"):
@@ -99,13 +117,12 @@ def extract(path: Path) -> ExtractResult:
         result = _extract_xlsx(work)
     elif suffix == "ppt":
         work = _libreoffice_convert(path, "pptx")
-        result = _extract_pptx(work)
+        result = _extract_pages(work)
     elif suffix == "odp":
-        # LibreOffice can convert to .txt directly for simplicity.
-        work = _libreoffice_convert(path, "txt")
-        result = _extract_text(work)
+        work = _libreoffice_convert(path, "pptx")
+        result = _extract_pages(work)
     elif suffix == "pdf":
-        result = _extract_pdf(path)
+        result = _extract_pages(path)
     elif suffix == "xlsx":
         result = _extract_xlsx(path)
     elif suffix == "xls":
@@ -115,16 +132,16 @@ def extract(path: Path) -> ExtractResult:
         result = _extract_csv(path)
     elif suffix == "docx":
         result = _extract_docx(path)
-    elif suffix == "pptx":
-        result = _extract_pptx(path)
+    elif suffix == "pptx" or suffix in IMAGES:
+        result = _extract_pages(path)
     elif suffix in ("txt", "md", "rtf", "html", "htm"):
-        result = _extract_text(path)
         if suffix == "rtf":
-            result.text = _strip_rtf(result.text)
-            result.char_count = len(result.text)
+            text = rtf_text(path.read_bytes())
         elif suffix in ("html", "htm"):
-            result.text = _strip_html(result.text)
-            result.char_count = len(result.text)
+            text = read(path).text()
+        else:
+            text = _decode(path.read_bytes())
+        result = ExtractResult(text=text, char_count=len(text))
     else:
         raise ExtractError(f"unhandled suffix: .{suffix}")
 
@@ -143,42 +160,8 @@ def extract(path: Path) -> ExtractResult:
 # Per-format extractors
 # ---------------------------------------------------------------------------
 
-def _extract_text(path: Path) -> ExtractResult:
-    raw = path.read_bytes()
-    # Heuristic decode: try utf-8, fall back to latin-1.
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        text = raw.decode("latin-1", errors="replace")
-    return ExtractResult(text=text, char_count=len(text))
-
-
-def _strip_html(text: str) -> str:
-    # Rough HTML to text. PRD calls HTML "text only", so we don't need fidelity.
-    text = re.sub(r"(?is)<script[^>]*>.*?</script>", " ", text)
-    text = re.sub(r"(?is)<style[^>]*>.*?</style>", " ", text)
-    text = re.sub(r"(?is)<br\s*/?>", "\n", text)
-    text = re.sub(r"(?is)</p>", "\n\n", text)
-    text = re.sub(r"(?s)<[^>]+>", " ", text)
-    # Collapse extreme whitespace runs but keep newlines.
-    text = re.sub(r"[ \t\r\f\v]+", " ", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
-
-
-_RTF_CTRL = re.compile(r"\\[a-zA-Z]+-?\d* ?|\\['][0-9a-fA-F]{2}|[{}]")
-
-
-def _strip_rtf(text: str) -> str:
-    return _RTF_CTRL.sub("", text)
-
-
 def _extract_csv(path: Path) -> ExtractResult:
-    raw = path.read_bytes()
-    try:
-        decoded = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        decoded = raw.decode("latin-1", errors="replace")
+    decoded = _decode(path.read_bytes())
     rows: list[list[str]] = []
     text_parts: list[str] = []
     reader = csv.reader(io.StringIO(decoded))
@@ -216,6 +199,7 @@ def _extract_xlsx(path: Path) -> ExtractResult:
             text_parts.append("\t".join(cells))
         tables.append(rows)
         text_parts.append("")  # blank line between sheets
+    text_parts += _formula_literals(path)
     text = "\n".join(text_parts)
     return ExtractResult(
         text=text,
@@ -223,6 +207,30 @@ def _extract_xlsx(path: Path) -> ExtractResult:
         sheet_count=len(wb.worksheets),
         payload={"tables": tables},
     )
+
+
+_FORMULA_LITERAL_RE = re.compile(r'"((?:[^"]|"")*)"')
+
+
+def _formula_literals(path: Path) -> list[str]:
+    """Text typed inside formulas. Released files hold values only, but the
+    model should still see a name that lives in one: the same person may be
+    written elsewhere in a way only context makes clear."""
+    from openpyxl import load_workbook
+    seen: dict[str, None] = {}
+    wb = load_workbook(filename=str(path), read_only=True, data_only=False)
+    try:
+        for ws in wb.worksheets:
+            for row in ws.iter_rows(values_only=True):
+                for v in row:
+                    if isinstance(v, str) and v.startswith("="):
+                        for lit in _FORMULA_LITERAL_RE.findall(v):
+                            lit = lit.replace('""', '"').strip()
+                            if any(ch.isalpha() for ch in lit) and len(lit) > 1:
+                                seen[lit] = None
+    finally:
+        wb.close()
+    return list(seen)
 
 
 _TXBX_RE = re.compile(r"<w:txbxContent>.*?</w:txbxContent>", re.DOTALL)
@@ -305,48 +313,16 @@ def _extract_docx(path: Path) -> ExtractResult:
     )
 
 
-def _extract_pdf(path: Path) -> ExtractResult:
-    import pdfplumber
-
-    text_parts: list[str] = []
-    page_count = 0
-    with pdfplumber.open(str(path)) as pdf:
-        page_count = len(pdf.pages)
-        for page in pdf.pages:
-            t = page.extract_text() or ""
-            text_parts.append(t)
-    text = "\n".join(text_parts)
-    if page_count and not text.strip():
-        # A scanned/image PDF would otherwise sail through with "no PII found"
-        # and release an empty output as verified (CODE_REVIEW M6).
-        raise ExtractError(
-            "this PDF has no extractable text - it looks like a scanned or "
-            "image-only PDF. OCR is not supported in v1."
-        )
-    return ExtractResult(text=text, char_count=len(text), page_count=page_count)
-
-
-def _extract_pptx(path: Path) -> ExtractResult:
-    from pptx import Presentation
-
-    pres = Presentation(str(path))
-    text_parts: list[str] = []
-    slide_count = 0
-    for slide in pres.slides:
-        slide_count += 1
-        for shape in slide.shapes:
-            if shape.has_text_frame:
-                for para in shape.text_frame.paragraphs:
-                    for run in para.runs:
-                        if run.text:
-                            text_parts.append(run.text)
-        # Speaker notes - separate XML in PPTX, equally important to scrub.
-        if slide.has_notes_slide:
-            notes = slide.notes_slide.notes_text_frame.text
-            if notes:
-                text_parts.append(notes)
-    text = "\n".join(text_parts)
-    return ExtractResult(text=text, char_count=len(text), page_count=slide_count)
+def _extract_pages(path: Path) -> ExtractResult:
+    """PDF, slides and images: text layer, tables, form fields, notes, and
+    local OCR for scanned pages. `coverage` says what could not be read."""
+    doc = read(path)
+    text = doc.text()
+    if not text.strip():
+        raise ExtractError("no readable text was found in this file"
+                           + ("" if ocr.available() else " - it looks scanned, and Tesseract (local OCR) is not installed"))
+    return ExtractResult(text=text, char_count=len(text), page_count=len(doc.sections),
+                         payload={"coverage": [c.__dict__ for c in doc.coverage]})
 
 
 # ---------------------------------------------------------------------------
@@ -354,38 +330,18 @@ def _extract_pptx(path: Path) -> ExtractResult:
 # ---------------------------------------------------------------------------
 
 def libreoffice_available() -> bool:
-    return shutil.which("soffice") is not None or shutil.which("libreoffice") is not None
+    return convert.available()
 
 
 def _libreoffice_convert(src: Path, target_ext: str) -> Path:
-    """Convert `src` to `target_ext` using LibreOffice. Returns the new path.
-
-    Output written into a temp directory next to the upload root and not
-    deleted by us - the caller owns lifecycle. We do *not* leave the file
-    in `/uploads` because it would survive normal cleanup logic.
-    """
-    if not libreoffice_available():
-        raise ExtractError("libreoffice not installed; .doc/.ppt/.odf formats unavailable")
-
-    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    """Convert in a throw-away profile with macros, links and network off
+    (docanon.formats.convert). The caller owns the returned file's folder."""
     out_dir = Path(tempfile.mkdtemp(prefix="docanon-conv-"))
-    cmd = [soffice, "--headless", "--convert-to", target_ext, "--outdir", str(out_dir), str(src)]
     log.info("libreoffice convert: %s -> %s", src.suffix, target_ext)
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=120)
-    except subprocess.TimeoutExpired as exc:
-        raise ExtractError("libreoffice conversion timed out") from exc
-    if proc.returncode != 0:
-        raise ExtractError(f"libreoffice failed: {proc.stderr.decode(errors='ignore')[:200]}")
-
-    # LibreOffice writes "<basename>.<target_ext>" into out_dir.
-    converted = out_dir / f"{src.stem}.{target_ext}"
-    if not converted.exists():
-        # Some LibreOffice versions emit different casing.
-        for cand in out_dir.iterdir():
-            if cand.suffix.lower() == f".{target_ext}":
-                converted = cand
-                break
-    if not converted.exists():
-        raise ExtractError("libreoffice produced no output")
-    return converted
+        done, _ = convert.convert(src, src.suffix.lower().lstrip("."), out_dir, Limits())
+        check_file(done, target_ext, Limits())
+    except BaseException:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise
+    return done

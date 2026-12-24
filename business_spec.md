@@ -174,7 +174,32 @@ The PRD listed six open questions. All six are resolved as built (items 1-6), fo
 16. **Preview type toggles (2026-09-27).** One click keeps an entire type as original text across the whole document (for when a model mislabels a whole category).
 17. **Community ids are for spreadsheets only (owner, 2026-09-28).** With Family Graph connected, a roster (xlsx/xls/ods/csv) gets one lifelong id per person (`[I…]`) and household (`[F…]`). PDFs, Word files, slides, and plain text never reach Family Graph and come out exactly as they would with it disconnected: no identity fields in the key, no FAMILY_ID column. Protection of those ids is by the exact tokens a roster run wrote, never by their shape, and the forgiving restore of them (lowercase, bare hex) only switches on when a selected key actually holds community ids - a 16-character hex string in an ordinary document is never touched. A slow Family Graph (a large roster can take a minute or two) is waited for, up to `FAMILYGRAPH_ROSTER_TIMEOUT_S` (600 s); if it still does not answer, nothing is scrubbed and the operator retries or explicitly continues without community ids.
 
-**Deferred to v2:**
+**Deferred to v2 (both done in version 2):**
 
-18. Optional AES-encrypted key files at rest.
-19. In-place highlight-and-tag in the preview panel (custom terms cover the need for now).
+18. Encrypted key files at rest.
+19. Marking text in the document itself, now in the workspace.
+
+---
+
+## Version 2 (added 2026-12-24)
+
+**What changed in the product.** It was one person cleaning one file on one Mac. It is now a small core that can run in three places: a Mac, a private server such as an NVIDIA DGX Spark, or inside a product you already have. The promise is the same. Originals and the list of who is who stay where you put them.
+
+**Decisions**
+
+1. **Nobody has to adopt it.** Each connection to another product is optional and off by default. This repository tests them against made-up receivers and changes no other project.
+2. **A name is not a person.** Two students can share one. The app joins records on evidence and asks when it is not sure. It never guesses. That costs some clicks on lists that have only names, and we accept that.
+3. **A person approves every file.** The app never says a file is anonymous or 100 percent clean. It says what it read, what it left out and what it checked.
+4. **Some material stays home.** Enrollment, health, IEP, payroll and HR files are never sent to an outside AI, even after they are cleaned.
+5. **Layout is worth less than safety.** Output is a new, plain file.
+6. **Outside AI is a separate choice.** It needs an administrator, a review of the provider's terms, and a container that holds no key.
+7. **One server, a small team.** No cluster, no single sign-on yet.
+8. **The browser edition is a demo.** It is not approved for sensitive files.
+
+**What has to be true before real files go in**
+
+- The owner approves the go-live.
+- It has run on the real server with the real model, on made-up files, and the results were read.
+- A person who did not build it has looked at the security.
+- The backup was restored once, on purpose.
+- Someone is named to approve files and someone to hold the vault key.

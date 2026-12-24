@@ -199,7 +199,7 @@ def test_restore_markdown_file(tmp_path):
     src = tmp_path / "analysis.md"
     src.write_text(f"# Findings\n- **person_{JANE.lower()}** gave the most\n- Contact: {EMAIL}\n")
     res = restore_file(src, _index(KEY), display_name="analysis.md")
-    assert res.output_path.name == "analysis_restored.md"
+    assert res.download_name == "analysis_restored.md"
     assert res.output_path.read_text() == "# Findings\n- **Jane Smith** gave the most\n- Contact: jane@x.org\n"
     assert res.report.restored == 2 and res.report.residual == 0
 
@@ -227,7 +227,7 @@ def test_restore_xlsx_the_ai_rebuilt(tmp_path):
     src = tmp_path / "segments_anon_ab12cd34.xlsx"
     wb.save(src)
     res = restore_file(src, _index(KEY), display_name=src.name)
-    assert res.output_path.name == "segments_restored.xlsx"
+    assert res.download_name == "segments_restored.xlsx"
     ws2 = load_workbook(res.output_path).active
     assert [c.value for c in ws2[2]] == ["Jane Smith", "jane@x.org", "major", 500]
     assert ws2["A3"].value == "Bob Torres"
@@ -357,7 +357,7 @@ def test_numeric_phone_zip_and_date_cells_are_scrubbed(tmp_path):
                        reg.replacements["78701"]]
     assert row[3] == f"{reg.replacements['2011-03-14']} 00:00:00"
     assert row[4] == 250                          # untouched number stays a number
-    assert verify_output(out, reg.as_replacement_map()).passed
+    assert verify_output(out, reg.as_replacement_map()).total_matches == 0
 
 
 def test_short_value_never_corrupts_shared_string_indexes(tmp_path):
@@ -409,7 +409,7 @@ def test_sheet_named_after_a_family_round_trips(tmp_path):
     assert wb2.sheetnames == [token, "Summary"]
     assert wb2["Summary"]["A1"].value == f"='{token}'!B1*2"
     assert wb2.defined_names["smith_total"].attr_text == f"'{token}'!$B$1"
-    assert verify_output(out, reg.as_replacement_map()).passed
+    assert verify_output(out, reg.as_replacement_map()).total_matches == 0
 
     assert result.sheet_titles == {token: "Smith Family"}
 
@@ -446,9 +446,8 @@ def _formula_parses(formula: str) -> bool:
 def _anon_and_restore_titles(tmp_path, titles, rmap_values):
     """Build a workbook with `titles`, a Summary sheet referencing each, run
     anonymize -> restore through the real key file. Returns both workbooks."""
-    import json as _json
     from openpyxl import Workbook, load_workbook
-    from app.key_files import save_key_file
+    from app.key_files import load_key_file, save_key_file
     from app.mapper import EntityRegistry
     from app.restorer import build_index
     from app.scrubber import scrub_xlsx
@@ -469,7 +468,7 @@ def _anon_and_restore_titles(tmp_path, titles, rmap_values):
     result = scrub_xlsx(src, reg.as_replacement_map(), out)
     key_path = save_key_file("ab12cd34", "t.xlsx", {}, ["PERSON"], reg,
                              sheet_titles=result.sheet_titles)
-    key = _json.loads(key_path.read_text())
+    key = load_key_file(key_path)
     res = restore_file(out, build_index([(key_path.name, key)]), display_name=out.name)
     return load_workbook(out), load_workbook(res.output_path), key, res
 
@@ -568,7 +567,7 @@ def test_sheet_title_only_pii_is_detected_and_verified(tmp_path):
     out = tmp_path / "o.xlsx"
     scrub_xlsx(src, reg.as_replacement_map(), out)
     assert "Maria" not in extract(out).text
-    assert verify_output(out, reg.as_replacement_map()).passed
+    assert verify_output(out, reg.as_replacement_map()).total_matches == 0
     # And a title that was NOT scrubbed fails verification.
     assert not verify_output(src, reg.as_replacement_map()).passed
 
@@ -620,7 +619,7 @@ def test_formula_reference_equal_to_a_pii_value_does_not_block_release(tmp_path)
     scrub_xlsx(src, rmap, out)
     ws2 = load_workbook(out).active
     assert ws2["A1"].value == '="[PERSON_3A4F9C2B1D0E]"&B7'
-    assert verify_output(out, rmap).passed
+    assert verify_output(out, rmap).total_matches == 0
     # A literal left in a formula is still caught.
     leaky = tmp_path / "leak.xlsx"
     wb2 = Workbook()
@@ -648,11 +647,12 @@ def test_overlapping_detections_leave_no_fragment(tmp_path):
     with _patch.object(detector.llm, "llm_call", return_value=fake):
         pipeline.run_extract_and_detect(sess)
     assert "Patient Jane Smith" in sess.registry.replacements
+    rmap = sess.registry.as_replacement_map()      # purged from memory on success
     pipeline.confirm_and_scrub(sess)
     assert sess.verify_result["passed"]
     out = sess.output_path.read_text()
     assert "Smith" not in out and "Jane" not in out
-    idx = build_index([("k", {"replacement_map": sess.registry.as_replacement_map()})])
+    idx = build_index([("k", {"replacement_map": rmap})])
     assert restore_text(out, idx)[0] == "Patient Jane Smith visited. Jane Smith called. Patient Jane waited."
 
 
@@ -711,7 +711,7 @@ def test_non_ascii_names_in_formulas_and_metadata_are_scrubbed(tmp_path):
     t_j = reg.replacements["José"].strip("[]")
     assert anon["Summary"]["A1"].value == f"='{t_ja}'!E2+'{t_ja}'!E3"
     assert anon["Summary"]["A3"].value == f"={t_j}!A1"            # unquoted stays unquoted
-    assert verify_output(out, rmap).passed
+    assert verify_output(out, rmap).total_matches == 0
 
     res = restore_file(out, build_index([("k", {"replacement_map": rmap,
                                                  "sheet_titles": result.sheet_titles})]))

@@ -53,9 +53,14 @@ def test_is_local_url_localhost():
     from app.endpoints import is_local_url
     assert is_local_url("http://localhost:11434")
     assert is_local_url("http://127.0.0.1")
-    assert is_local_url("http://192.168.1.5:11434")
-    assert is_local_url("http://10.0.0.5")
-    assert is_local_url("http://172.16.5.5")
+    # Another machine on the LAN only over https (SEC-03).
+    assert is_local_url("https://192.168.1.5:11434")
+    assert is_local_url("https://10.0.0.5")
+    assert not is_local_url("http://192.168.1.5:11434")
+    assert not is_local_url("http://172.16.5.5")
+    # Cloud metadata, wildcard, credentials in the URL.
+    for bad in ("http://169.254.169.254", "https://169.254.169.254", "http://0.0.0.0:11434", "http://u:p@127.0.0.1"):
+        assert not is_local_url(bad), bad
 
 
 def test_is_local_url_public_ip_rejected():
@@ -102,18 +107,19 @@ def test_atomic_write_no_partial_files(tmp_path):
 def test_nonlocal_endpoint_rejected_without_flag():
     """CODE_REVIEW H2: locality is enforced server-side, not just in the browser."""
     from app import endpoints as ep
-    with pytest.raises(ValueError, match="not a local address"):
+    with pytest.raises(ValueError, match="no override"):
         ep.add_or_update({
             "nickname": "cloud", "base_url": "http://8.8.8.8:11434",
             "api_style": "ollama", "model": "m",
         })
 
 
-def test_nonlocal_endpoint_saved_with_explicit_flag():
+def test_nonlocal_endpoint_has_no_override():
+    """SEC-03 removed the old allow_nonlocal escape hatch."""
     from app import endpoints as ep
-    saved = ep.add_or_update({
-        "nickname": "cloud", "base_url": "http://8.8.8.8:11434",
-        "api_style": "ollama", "model": "m", "allow_nonlocal": True,
-    })
-    assert saved["allow_nonlocal"] is True
-    assert ep.delete(saved["id"]) is True
+    with pytest.raises(ValueError, match="no override"):
+        ep.add_or_update({
+            "nickname": "cloud", "base_url": "https://8.8.8.8:11434",
+            "api_style": "ollama", "model": "m", "allow_nonlocal": True,
+        })
+    assert all(e["nickname"] != "cloud" for e in ep.list_endpoints())

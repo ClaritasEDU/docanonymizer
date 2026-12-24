@@ -1,0 +1,7 @@
+{
+  "destinations": [
+    { "name": "sample-app", "title": "Sample application", "mode": "pull", "audience": "sample-app", "formats": ["xlsx", "csv", "json"] },
+    { "name": "sample-push", "title": "Sample receiver", "mode": "push", "audience": "sample-push", "url": "https://receiver.example.internal", "secret_file": "/run/secrets/sample_push" },
+    { "name": "outside-ai", "title": "Outside AI provider", "mode": "external", "audience": "outside-ai", "url": "http://outbound:8095", "secret_file": "/run/secrets/outbound_secret" }
+  ]
+}

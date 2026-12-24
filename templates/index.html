@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <title>DOC-ANON</title>
+<meta name="csrf" content="{{ csrf }}" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <link rel="icon" href="data:," />
 <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}" />
@@ -12,7 +13,10 @@
 
   <header class="app-header">
     <span class="title">DOC-ANON</span>
-    <span class="ver">v1.4</span>
+    <span class="ver">v2.0</span>
+    <span class="grow"></span>
+    <a class="btn secondary sm" href="/workspace">[ WORKSPACE ]</a>
+    <button type="button" class="btn secondary sm" id="btn-lock">[ LOCK ]</button>
   </header>
 
   <!-- ============================================
@@ -26,7 +30,7 @@
     <span class="grow"></span>
     <select id="endpoint-select" aria-label="active endpoint"></select>
     <button type="button" class="btn secondary sm" id="btn-toggle-endpoints">[ MANAGE ENDPOINTS ]</button>
-    <button type="button" class="btn secondary sm" id="btn-toggle-github">[ MANAGE GITHUB ]</button>
+    {% if github %}<button type="button" class="btn secondary sm" id="btn-toggle-github">[ MANAGE GITHUB ]</button>{% endif %}
     <button type="button" class="btn secondary sm" id="btn-toggle-familygraph">[ FAMILY GRAPH: OFF ]</button>
     <button type="button" class="btn secondary sm" id="btn-toggle-theme">[ DARK ]</button>
   </section>
@@ -56,7 +60,7 @@
       <input type="text" id="ep-model" name="model" required placeholder="llama3.2" />
       <label for="ep-chunk">CHUNK TOKENS</label>
       <input type="number" id="ep-chunk" name="chunk_tokens" value="2000" min="200" max="32000" />
-      <div class="warn hidden" id="ep-warn">[!] non-local URL detected. This may send your document to an external server. Confirm to save.</div>
+      <div class="warn hidden" id="ep-warn">[!] This address is not allowed. Use a model on this machine, or a local network server over https.</div>
       <div class="form-actions">
         <button type="button" class="btn secondary sm" id="btn-test-endpoint">[ TEST ]</button>
         <button type="submit" class="btn sm" id="btn-save-endpoint">[ SAVE ]</button>
@@ -66,7 +70,7 @@
     </form>
   </section>
 
-  <!-- ============================================
+{% if github %}  <!-- ============================================
        GITHUB MANAGER PANEL
        ============================================ -->
   <section class="panel hidden" id="panel-github">
@@ -95,6 +99,7 @@
       </div>
     </form>
   </section>
+{% endif %}
 
   <!-- ============================================
        FAMILY GRAPH PANEL (community ids for rosters)
@@ -155,8 +160,8 @@
     </div>
 
     <div class="section-label">CUSTOM TERMS - GUARANTEED CATCHES</div>
-    <div class="sub" style="margin-bottom: 6px;">One per line. Names, organizations, project names the model might miss. Optional type prefix like <span class="muted">ORG: St. Theresa</span> (default PERSON).</div>
-    <textarea id="custom-terms" rows="3" spellcheck="false" style="width:100%;" placeholder="Jane Smith&#10;ORG: St. Theresa Catholic School"></textarea>
+    <div class="sub" style="margin-bottom: 6px;">One per line. Names, organizations, project names the model might miss. Optional type prefix like <span class="muted">ORG: Example Academy</span> (default PERSON).</div>
+    <textarea id="custom-terms" rows="3" spellcheck="false" style="width:100%;" placeholder="Jane Smith&#10;ORG: Example Academy"></textarea>
 
     <div style="height: 22px;"></div>
     <button type="button" class="btn block" id="btn-detect" disabled>[ DETECT PII ]</button>
@@ -199,15 +204,28 @@
 
     <div class="section-label hidden" id="lbl-scrub">SCRUB &amp; VERIFY</div>
     <div class="progress hidden" id="progress-scrub"></div>
+    <div class="hidden" id="block-findings">
+      <div class="section-label">ANSWER THESE BEFORE RELEASE</div>
+      <div class="sub" style="margin-bottom: 8px;">The final check read the finished file and found values that look personal. Nothing is released until each one is masked, or kept with a reason.</div>
+      <div class="community-review" id="findings"></div>
+      <div class="preview-actions">
+        <button type="button" class="btn" id="btn-findings-apply">[ APPLY AND CHECK AGAIN ]</button>
+        <button type="button" class="btn secondary" id="btn-findings-mask">[ MASK ALL ]</button>
+        <button type="button" class="btn secondary" id="btn-findings-cancel">[ CANCEL FILE ]</button>
+        <span class="grow"></span>
+        <span class="preview-hint" id="findings-meta" aria-live="polite"></span>
+      </div>
+      <div class="errline hidden" id="findings-error" role="alert"></div>
+    </div>
 
     <div class="section-label hidden" id="lbl-results">RESULTS</div>
     <div class="hidden" id="block-results">
       <div class="results" id="results-table"></div>
       <div class="actions">
         <button type="button" class="btn" id="btn-dl-file" disabled>[ DOWNLOAD FILE ]</button>
-        <button type="button" class="btn" id="btn-dl-key" disabled>[ DOWNLOAD KEY ]</button>
+        <button type="button" class="btn secondary" id="btn-dl-key" disabled>[ EXPORT ENCRYPTED KEY ]</button>
         <button type="button" class="btn secondary" id="btn-view-text" disabled>[ VIEW ON SCREEN ]</button>
-        <button type="button" class="btn secondary" id="btn-push-github" disabled>[ PUSH TO GITHUB ]</button>
+        {% if github %}<button type="button" class="btn secondary" id="btn-push-github" disabled>[ PUSH TO GITHUB ]</button>{% endif %}
       </div>
 
       <!-- Anonymized text panel (opens automatically once verified) -->
@@ -228,7 +246,7 @@
       </div>
     </div>
 
-    <!-- GitHub push panel -->
+{% if github %}    <!-- GitHub push panel -->
     <div class="panel hidden" id="panel-push">
       <h3>[ PUSH TO GITHUB ]</h3>
       <div class="form">
@@ -245,6 +263,7 @@
       </div>
       <div id="push-result" class="muted" style="font-size: 12px;"></div>
     </div>
+{% endif %}
   </section>
 
   <!-- ============================================
@@ -252,7 +271,12 @@
        ============================================ -->
   <section id="mode-unanonymize" class="hidden">
     <div class="section-label">1. KEYS</div>
-    <div class="sub" style="margin-bottom: 8px;">Every identifier is unique across all of your keys, so leaving them all selected is safe. Older 4-character keys are opt-in.</div>
+    <div class="sub" style="margin-bottom: 8px;">Pick the key of the file you gave the AI. Select more than one only when the answer draws on several files.</div>
+    <div class="note-plain hidden" id="keys-migrate" role="status">
+      <span id="keys-migrate-text"></span>
+      <button type="button" class="btn sm" id="btn-keys-migrate">[ ENCRYPT OLD KEYS ]</button>
+      <button type="button" class="btn danger sm hidden" id="btn-keys-delete-old">[ DELETE UNENCRYPTED ORIGINALS ]</button>
+    </div>
     <div class="key-list" id="key-list" role="group" aria-label="saved keys"></div>
     <div class="preview-actions" style="margin-top: 8px;">
       <button type="button" class="btn secondary sm" id="btn-keys-all">[ SELECT ALL ]</button>
@@ -306,6 +330,24 @@
   </div>
 
 </main>
+
+<dialog class="panel" id="dlg-pass" aria-labelledby="pass-title">
+  <form class="form" id="form-pass" method="dialog">
+    <h3 id="pass-title"></h3>
+    <div class="sub" id="pass-note"></div>
+    <label for="pass-1">PASSPHRASE</label>
+    <input type="password" id="pass-1" />
+    <div id="pass-repeat">
+      <label for="pass-2">AGAIN</label>
+      <input type="password" id="pass-2" autocomplete="new-password" />
+    </div>
+    <div class="errline hidden" id="pass-error" role="alert"></div>
+    <div class="form-actions">
+      <button type="submit" class="btn sm">[ OK ]</button>
+      <button type="button" class="btn secondary sm" id="btn-pass-cancel">[ CANCEL ]</button>
+    </div>
+  </form>
+</dialog>
 
 <!-- Bootstrap data the JS needs to render PII rows + format notes. -->
 <script id="bootstrap-data" type="application/json">

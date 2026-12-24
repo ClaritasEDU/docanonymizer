@@ -226,6 +226,7 @@ class RestoreReport:
     legacy_ambiguous: int = 0
     community_variants: int = 0   # one person spelled differently across keys
     keys_used: list[str] = field(default_factory=list)
+    active_content_removed: bool = False   # formulas/links that reach outside
 
     def as_dict(self) -> dict:
         return {
@@ -239,6 +240,7 @@ class RestoreReport:
             "legacy_ambiguous": self.legacy_ambiguous,
             "community_variants": self.community_variants,
             "keys_used": self.keys_used,
+            "active_content_removed": self.active_content_removed,
         }
 
 

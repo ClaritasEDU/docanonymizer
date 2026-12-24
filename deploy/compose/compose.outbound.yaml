@@ -1,0 +1,34 @@
+# OFF by default. Lets the service ask an outside AI provider about files that
+# were already approved. Read docs/DEPLOY.md, "Outside analysis", first.
+#   docker compose -f compose.yaml -f compose.gpu.yaml -f compose.outbound.yaml up -d
+# This container is the only one with a way out. It gets no vault key, no
+# store and no original. Limit it to the provider's address in your firewall.
+services:
+  service:
+    environment:
+      DOCANON_CONNECTORS_FILE: /etc/docanon/connectors.json
+      DOCANON_TRUSTED_INTERNAL: parser:8090,model:11434,outbound:8095
+    secrets: [vault_key, parser_secret, outbound_secret]
+    volumes: ["${DOCANON_CONNECTORS:?path of connectors.json}:/etc/docanon/connectors.json:ro"]
+    networks: [edge, inside, send]
+  outbound:
+    image: ${DOCANON_IMAGE:-docanon:2.0.0}
+    command: [python, -m, docanon.connectors.outbound]
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    environment: { DOCANON_OUTBOUND_CONFIG: /etc/docanon/outbound.json }
+    volumes: ["${DOCANON_OUTBOUND:?path of outbound.json}:/etc/docanon/outbound.json:ro"]
+    secrets: [outbound_secret, provider_key]
+    tmpfs: ["/tmp:size=512m,mode=1777,noexec,nosuid,nodev"]
+    networks: [send, out]
+    mem_limit: 1g
+    pids_limit: 100
+networks:
+  send: { internal: true }
+  out: {}
+secrets:
+  outbound_secret: { file: "${DOCANON_SECRETS_DIR}/outbound.secret" }
+  provider_key: { file: "${DOCANON_SECRETS_DIR}/provider.key" }

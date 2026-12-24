@@ -1,0 +1,11 @@
+# local-path keeps data on this node, unencrypted by itself. The records are
+# sealed; still put the volume on an encrypted disk.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: docanon-cases }
+spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 20Gi } } }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: docanon-models }
+spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 80Gi } } }

@@ -9,24 +9,13 @@ NEVER log PII values. Modules log metadata only (counts, types, sizes).
 from __future__ import annotations
 
 import logging
+import logging.handlers
+import os
 import sys
-import time
-from typing import Optional
+
+from docanon.logs import SafeFormatter
 
 from .config import LOG_FILE, LOG_LEVEL
-
-
-class _ZuluFormatter(logging.Formatter):
-    """ISO-8601 UTC timestamp with `Z` suffix."""
-
-    converter = time.gmtime
-
-    def formatTime(self, record: logging.LogRecord, datefmt: Optional[str] = None) -> str:
-        ct = self.converter(record.created)
-        return time.strftime("%Y-%m-%dT%H:%M:%SZ", ct)
-
-
-_FORMAT = "%(asctime)s [%(levelname)s] [%(module_label)s] %(message)s"
 
 
 class _ModuleLabelAdapter(logging.LoggerAdapter):
@@ -52,9 +41,13 @@ def _configure_root() -> None:
     for h in list(root.handlers):
         root.removeHandler(h)
 
-    fmt = _ZuluFormatter(_FORMAT)
+    fmt = SafeFormatter()
 
-    file_h = logging.FileHandler(LOG_FILE, encoding="utf-8")
+    file_h = logging.handlers.RotatingFileHandler(LOG_FILE, encoding="utf-8", maxBytes=5_000_000, backupCount=3)
+    try:
+        os.chmod(LOG_FILE, 0o600)
+    except OSError:
+        pass
     file_h.setFormatter(fmt)
     root.addHandler(file_h)
 

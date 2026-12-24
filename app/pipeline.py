@@ -7,29 +7,41 @@ live in memory only - this is a single-user local tool.
 
 from __future__ import annotations
 
+import hashlib
+import os
+import re
 import shutil
 import threading
 import time
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
 from . import community as community_mod
 from . import endpoints as endpoints_mod
-from .config import KEYS_DIR, OUTPUT_DIR, UPLOADS_DIR
+from docanon.core.detect import detect
+from docanon.core.ir import NEEDS_DECISION
+from docanon.core.errors import DocAnonError, ReleaseBlocked
+from docanon.formats.read import read
+
+from .config import OUTPUT_DIR, RESTORED_DIR, STAGING_DIR, UPLOADS_DIR
 from .detector import detect_pii, is_plain_amount
 from .extractors import ExtractResult, extract
 from .key_files import new_session_id, save_key_file
+from docanon.security.redact import safe_error
 from .logging_setup import get_logger
 from .backstop import column_consensus, pattern_hits
 from .mapper import VALID_TAGS, EntityRegistry
+from .release_build import rebuild
 from .replacer import LiteralReplacer, overlap_unions
 from .scrubber import scrub_csv, scrub_docx, scrub_text, scrub_xlsx
-from .verifier import verify_output
+from .verifier import TO_APP, verify_output
 
 log = get_logger("pipeline")
 
+
+# Already an identifier, not a person: `I`/`F` + hex from an earlier run.
+_COMMUNITY_SHAPE = re.compile(r"\[?[IF](?:[0-9A-F]{16}|[0-9A-F]{8})\]?")
 
 _SESSIONS: dict[str, "Session"] = {}
 _SESSIONS_LOCK = threading.Lock()
@@ -67,6 +79,17 @@ class Session:
     # Family Graph calls for one session can never overlap.
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
     error: Optional[str] = None
+    # Findings that need a decision before anything is released (SEC-02):
+    # [{"id","type","text","why","blocking"}]. Real values - cleared on finish.
+    findings: list[dict] = field(default_factory=list)
+    accepted: list[tuple[str, str]] = field(default_factory=list)       # (type, text) kept on purpose
+    dispositions: list[dict] = field(default_factory=list)              # {"type","action","reason"} - no values
+    kept_types: list[str] = field(default_factory=list)
+    coverage: list[dict] = field(default_factory=list)
+    digest: str = ""                   # SHA-256 of the exact verified bytes
+    counts: dict[str, int] = field(default_factory=dict)
+    totals: dict[str, int] = field(default_factory=dict)
+    cancelled: bool = False
     created_at: float = field(default_factory=time.monotonic)
     detected_at: Optional[float] = None   # when the preview became ready
     # Last operator action on this file (a review decision, retry, skip,
@@ -89,7 +112,7 @@ def new_session(upload_path: Path, original_filename: str, allowed_tags: list[st
     )
     with _SESSIONS_LOCK:
         _SESSIONS[sid] = sess
-    log.info("session created: id=%s file=%s", sid, original_filename)
+    log.info("session created: id=%s type=%s", sid, upload_path.suffix)
     return sess
 
 
@@ -113,7 +136,7 @@ def _idle(s: Session, now: float, max_idle_s: float, own_lock: bool = False) -> 
     # Never while a Family Graph call or a confirm holds the file: a long
     # review ends in a commit that may run for minutes, and discarding it
     # then loses the output of ids Family Graph has just written.
-    if (s.lock.locked() and not own_lock) or s.fg_busy or s.scrub_started:
+    if (s.lock.locked() and not own_lock) or s.fg_busy or (s.scrub_started and not s.findings):
         return False
     last = s.detected_at if s.last_activity is None else max(s.detected_at, s.last_activity)
     return now - last > max_idle_s
@@ -128,8 +151,9 @@ def expire_abandoned(max_idle_s: float = ABANDONED_AFTER_S) -> int:
     neither is a file with a Family Graph call or confirm in flight.
     """
     def stale(s: Session, now: float, own_lock: bool = False) -> bool:
-        return (s.detected_at is not None and s.verify_result is None
-                and s.error is None and not s.scrub_steps and _idle(s, now, max_idle_s, own_lock))
+        if s.detected_at is None or not _idle(s, now, max_idle_s, own_lock):
+            return False
+        return bool(s.findings) or (s.verify_result is None and s.error is None and not s.scrub_steps)
 
     with _SESSIONS_LOCK:
         candidates = [s for s in _SESSIONS.values() if stale(s, time.monotonic())]
@@ -151,7 +175,38 @@ def expire_abandoned(max_idle_s: float = ABANDONED_AFTER_S) -> int:
         discarded += 1
     if discarded:
         log.info("abandoned sessions discarded: %d", discarded)
+    _expire_finished(max_idle_s)
+    purge_restored(RESTORED_KEEP_S)
     return discarded
+
+
+RESTORED_KEEP_S = 24 * 60 * 60
+
+
+def _expire_finished(max_idle_s: float) -> None:
+    """Forget finished and failed runs. Their sanitized file and encrypted key
+    stay on disk; nothing else of them is needed."""
+    now = time.monotonic()
+    with _SESSIONS_LOCK:
+        for sid, s in list(_SESSIONS.items()):
+            ended = s.error is not None or (s.verify_result is not None and not s.findings)
+            if ended and now - max(s.created_at, s.last_activity or 0, s.detected_at or 0) > max_idle_s:
+                del _SESSIONS[sid]
+
+
+def purge_restored(older_than_s: float) -> int:
+    """Restored files hold real names. They are for downloading, not keeping."""
+    n = 0
+    for p in RESTORED_DIR.iterdir():
+        try:
+            if p.is_file() and time.time() - p.stat().st_mtime > older_than_s:
+                p.unlink()
+                n += 1
+        except OSError:
+            pass
+    if n:
+        log.info("restored files expired: %d", n)
+    return n
 
 
 def purge_stale_uploads() -> int:
@@ -160,7 +215,7 @@ def purge_stale_uploads() -> int:
     so it is deleted - as are leftover LibreOffice conversion temp dirs."""
     import tempfile
     removed = 0
-    for p in UPLOADS_DIR.iterdir():
+    for p in [*UPLOADS_DIR.iterdir(), *STAGING_DIR.iterdir()]:
         try:
             if p.is_dir():
                 shutil.rmtree(p, ignore_errors=True)
@@ -172,6 +227,7 @@ def purge_stale_uploads() -> int:
     for d in Path(tempfile.gettempdir()).glob("docanon-conv-*"):
         shutil.rmtree(d, ignore_errors=True)
         removed += 1
+    purge_restored(0)
     if removed:
         log.info("startup cleanup: %d stale upload(s) / conversion dir(s) deleted", removed)
     return removed
@@ -182,8 +238,22 @@ def discard_session(sid: str) -> None:
         sess = _SESSIONS.pop(sid, None)
     if not sess:
         return
+    with _PUBLISH_LOCK:
+        sess.cancelled = True
+        if sess.key_path is not None and not (sess.verify_result or {}).get("passed"):
+            sess.key_path.unlink(missing_ok=True)
     cleanup_session_files(sess, remove_output=True)
+    _purge_memory(sess)
     log.info("session discarded: id=%s", sid)
+
+
+def _purge_memory(sess: Session) -> None:
+    """Drop the document text and the value lists once they have served."""
+    if sess.registry is not None:
+        sess.counts = sess.registry.counts_per_type()
+        sess.totals = {"entities": sess.registry.total_entities(), "replacements": sess.registry.total_replacements()}
+    sess.extract = sess.registry = sess.preview = None
+    sess.custom_terms, sess.findings, sess.accepted = [], [], []
 
 
 def cleanup_session_files(sess: Session, remove_output: bool = False) -> None:
@@ -199,7 +269,7 @@ def cleanup_session_files(sess: Session, remove_output: bool = False) -> None:
             sess.upload_path.unlink()
             log.info("upload deleted: session=%s", sess.id)
     except OSError as exc:
-        log.warning("upload cleanup failed: %s", exc)
+        log.warning("upload cleanup failed: %s", safe_error(exc))
 
     # LibreOffice conversion dir (working_path lives in a docanon-conv-* tempdir).
     if sess.extract and sess.extract.working_path:
@@ -207,6 +277,12 @@ def cleanup_session_files(sess: Session, remove_output: bool = False) -> None:
         if wp != sess.upload_path and wp.parent.name.startswith("docanon-conv-"):
             shutil.rmtree(wp.parent, ignore_errors=True)
             log.info("conversion tempdir removed: session=%s", sess.id)
+
+    for p in STAGING_DIR.glob(f"*{sess.id}*"):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("staging cleanup failed: %s", type(exc).__name__)
 
     if sess.output_path:
         # Staged intermediates from the scrubber, if a crash left them behind.
@@ -222,7 +298,7 @@ def cleanup_session_files(sess: Session, remove_output: bool = False) -> None:
                     sess.output_path.unlink()
                     log.info("output removed: session=%s", sess.id)
             except OSError as exc:
-                log.warning("output cleanup failed: %s", exc)
+                log.warning("output cleanup failed: %s", safe_error(exc))
 
 
 # ---------------------------------------------------------------------------
@@ -239,11 +315,11 @@ def run_extract_and_detect(sess: Session) -> Session:
     try:
         sess.extract = extract(sess.upload_path)
     except Exception as exc:  # bubble up clean error to UI
-        log.error("session %s extract failed: %s", sess.id, exc)
+        log.error("session %s extract failed: %s", sess.id, safe_error(exc))
         cleanup_session_files(sess)
         # Set the error last - it is the completion signal the UI polls, and
         # cleanup must already be done when it appears.
-        sess.error = f"extraction failed: {exc}"
+        sess.error = f"extraction failed: {safe_error(exc)}"
         return sess
 
     def on_chunk(info: dict) -> None:
@@ -258,9 +334,9 @@ def run_extract_and_detect(sess: Session) -> Session:
             endpoint=sess.endpoint,
         )
     except Exception as exc:
-        log.error("session %s detect failed: %s", sess.id, exc)
+        log.error("session %s detect failed: %s", sess.id, safe_error(exc))
         cleanup_session_files(sess)
-        sess.error = f"detection failed: {exc}"
+        sess.error = f"detection failed: {safe_error(exc)}"
         return sess
 
     # Operator-supplied custom terms are guaranteed catches - registered after
@@ -270,7 +346,7 @@ def run_extract_and_detect(sess: Session) -> Session:
             try:
                 sess.registry.add(term, tag)
             except (ValueError, RuntimeError) as exc:
-                log.warning("custom term skipped: tag=%s reason=%s", tag, exc)
+                log.warning("custom term skipped: tag=%s reason=%s", tag, safe_error(exc))
 
     _backstop(sess)
 
@@ -297,7 +373,7 @@ def run_extract_and_detect(sess: Session) -> Session:
         try:
             sess.registry.add(union, tag)
         except (ValueError, RuntimeError) as exc:
-            log.warning("overlap union skipped: tag=%s reason=%s", tag, exc)
+            log.warning("overlap union skipped: tag=%s reason=%s", tag, safe_error(exc))
     if unions:
         log.info("session %s overlapping detections merged: %d", sess.id, len(unions))
 
@@ -331,7 +407,7 @@ def _backstop(sess: Session) -> None:
             reg.add(value, tag)
             added[source] = added.get(source, 0) + 1
         except (ValueError, RuntimeError) as exc:
-            log.warning("backstop value skipped: tag=%s reason=%s", tag, exc)
+            log.warning("backstop value skipped: tag=%s reason=%s", tag, safe_error(exc))
 
     if tables:
         detected = {o: ph.strip("[]").split("_", 1)[0] for o, ph in reg.replacements.items()}
@@ -339,9 +415,24 @@ def _backstop(sess: Session) -> None:
             add(v, tag, "column")
     for v, tag in pattern_hits(sess.extract.text, allowed or VALID_TAGS):
         add(v, tag, "pattern")
+    # The core's structural checks (column headers, name lists, labels). What
+    # they find shows in the preview now instead of blocking the output later.
+    try:
+        found = detect(read(sess.extract.working_path or sess.upload_path))
+    except DocAnonError as exc:
+        log.warning("session %s structural checks unavailable: %s", sess.id, exc.code)
+        found = []
+    in_text = sess.extract.text
+    for f in found:
+        v, tag = f.text.strip(), TO_APP.get(f.type, f.type)
+        if f.source == "wrap":                         # cut by a line break: take it as it stands in the text
+            m = re.search(r"\s*".join(map(re.escape, re.sub(r"\s", "", v))), in_text)
+            v = m.group() if m else v
+        if f.source != "wrapped" and v and v in in_text and not _COMMUNITY_SHAPE.fullmatch(v) and not is_plain_amount(v) and tag in VALID_TAGS:
+            add(v, tag, "structure")
     if added:
-        log.info("session %s backstop added: column_consensus=%d patterns=%d",
-                 sess.id, added.get("column", 0), added.get("pattern", 0))
+        log.info("session %s backstop added: column_consensus=%d patterns=%d structure=%d",
+                 sess.id, added.get("column", 0), added.get("pattern", 0), added.get("structure", 0))
 
 
 def confirm_and_scrub(sess: Session, deselected: Optional[list[str]] = None,
@@ -361,24 +452,83 @@ def confirm_and_scrub(sess: Session, deselected: Optional[list[str]] = None,
         return sess
     sess.scrub_started = True
 
+    # Unticking a value in the preview is a decision to leave it, so the final
+    # check does not ask about it again.
     for original in deselected or []:
+        ph = sess.registry.replacements.get(original)
+        if ph:
+            sess.accepted.append((ph.strip("[]").split("_", 1)[0], original))
         sess.registry.drop(original)
+    # Amounts the model was not allowed to mask are not accepted here: "48213"
+    # under "Student ID" looks like one too, and the final check must see it.
+    off = set(deselected_types or [])
+    if sess.allowed_tags:
+        off |= VALID_TAGS - set(sess.allowed_tags)
+    sess.kept_types = sorted(off)
     if deselected_types:
         n = sess.registry.drop_types(deselected_types)
         log.info("session %s types kept as original text: %s (%d values)",
                  sess.id, ",".join(sorted(deselected_types)), n)
 
+    return _scrub(sess)
+
+
+REASONS = ("public_information", "not_personal", "needed_for_analysis", "checked_against_source")
+
+
+def resolve_findings(sess: Session, items: list[dict]) -> int:
+    """Record the operator's answers. Returns how many findings they covered.
+    `mask` hides the value everywhere; `allow` keeps it, with a reason."""
+    by_id = {f["id"]: f for f in sess.findings}
+    n = 0
+    for it in items:
+        f = by_id.get(it.get("id")) if isinstance(it, dict) else None
+        if f is None:
+            raise ValueError("unknown finding")
+        if it.get("action") == "mask":
+            if not f["text"].strip():
+                raise ValueError("this finding has no value to mask")
+            if f["type"] == "COVERAGE":
+                raise ValueError("an unreadable part cannot be masked - compare it with the source")
+            tag = f["type"] if f["type"] in VALID_TAGS else "PERSON"
+            sess.registry.add(f["text"], tag)
+            sess.dispositions.append({"type": tag, "action": "mask", "reason": ""})
+        elif it.get("action") == "allow":
+            if f["blocking"] or it.get("reason") not in REASONS:
+                raise ValueError("choose a reason for leaving this value as it is")
+            sess.accepted.append((f["type"], f["text"]))
+            sess.dispositions.append({"type": f["type"], "action": "allow", "reason": it["reason"]})
+        else:
+            raise ValueError("action must be mask or allow")
+        n += 1
+    log.info("session %s findings answered: %d of %d", sess.id, n, len(by_id))
+    return n
+
+
+def rescrub(sess: Session) -> Session:
+    return _scrub(sess)
+
+
+def _scrub(sess: Session) -> Session:
+    """Write to staging, rebuild from inspected content, verify those exact
+    bytes, and only then publish them. Runs again after findings are answered."""
+    if sess.registry is None or sess.extract is None:
+        sess.error = "this file is no longer available"
+        return sess
+    sess.findings = []
     rmap = sess.registry.as_replacement_map()
     # Community identifiers committed to Family Graph by the confirm route.
     ov = community_mod.overrides_for(sess)
-    if not rmap and not ov.cells:
+    if not rmap and not ov.cells and not sess.accepted:
         sess.error = "no replacements to apply (registry empty)"
         return sess
 
     suffix = sess.extract.original_suffix
     out_ext = sess.extract.output_ext
-    out_name = f"{Path(sess.original_filename).stem}_anon_{sess.id}{out_ext}"
-    out_path = OUTPUT_DIR / out_name
+    # Opaque: this name travels to the AI tool with the file.
+    out_name = f"doc_anon_{sess.id}{out_ext}"
+    out_path = STAGING_DIR / f"scrub_{sess.id}{out_ext}"
+    ready_path = STAGING_DIR / f"ready_{sess.id}{out_ext}"
 
     sess.scrub_steps.append({"step": "applying replacements", "status": "active"})
     if ov.cells:
@@ -390,45 +540,65 @@ def confirm_and_scrub(sess: Session, deselected: Optional[list[str]] = None,
     replacer = LiteralReplacer(rmap, extra_protected=ov.tokens)
 
     try:
+        # First to plain values, while the results Excel saved for its formulas
+        # are still there; the scrub would lose them. This pass also yields the
+        # inventory of what the source held.
+        source = sess.extract.working_path
+        if suffix in ("xlsx", "xls", "ods", "docx", "doc", "odt"):
+            source = STAGING_DIR / f"source_{sess.id}{out_ext}"
+            sess.coverage = rebuild(sess.extract.working_path, source)
+        elif sess.extract.payload.get("coverage"):
+            sess.coverage = sess.extract.payload["coverage"]
         if suffix in ("xlsx", "xls", "ods"):
-            result = scrub_xlsx(sess.extract.working_path, replacer, out_path,
+            result = scrub_xlsx(source, replacer, out_path,
                                 cell_overrides=ov.cells, append_columns=ov.append_columns)
         elif suffix in ("docx", "doc", "odt"):
-            result = scrub_docx(sess.extract.working_path, replacer, out_path)
+            result = scrub_docx(source, replacer, out_path)
         elif suffix == "csv":
             result = scrub_csv(sess.extract, replacer, out_path,
                                cell_overrides=ov.cells, append_columns=ov.append_columns)
         else:
             result = scrub_text(sess.extract, replacer, out_path)
+        rebuild(out_path, ready_path)
+        out_path.unlink(missing_ok=True)
+        result.output_path = ready_path
     except Exception as exc:
-        log.error("session %s scrub failed: %s", sess.id, exc)
-        sess.output_path = out_path  # so cleanup can remove partials/staged
+        log.exception("session %s scrub failed: %s", sess.id, safe_error(exc))
         cleanup_session_files(sess, remove_output=True)
-        sess.output_path = None
-        sess.error = f"scrub failed: {exc}" + community_mod.after_commit_note(sess)
+        sess.error = f"scrub failed: {safe_error(exc)}" + community_mod.after_commit_note(sess)
+        if sess.cancelled:                      # its files vanished because the operator cancelled
+            sess.error = "this file was cancelled"
         return sess
 
     sess.scrub_steps[-1]["status"] = "done"
     for layer in result.layers_cleaned:
         sess.scrub_steps.append({"step": f"deep scrub: {layer}", "status": "done"})
     sess.formula_warnings = result.formula_warnings
-    sess.output_path = result.output_path
     community_mod.note_scrub(sess, ov, result.overrides_skipped)
 
     sess.scrub_steps.append({"step": "verification scan running", "status": "active"})
     try:
-        verify = verify_output(result.output_path, rmap, extra_protected=ov.tokens)
+        verify = verify_output(ready_path, rmap, extra_protected=ov.tokens,
+                               accepted=sess.accepted, accepted_types=sess.kept_types)
+        digest = _digest(ready_path)
         # Every original a community token replaced must be gone too - a name
         # cell the model never flagged is covered only by the identity layer.
-        if verify.passed and ov.identity_cells:
+        if not verify.total_matches and ov.identity_cells:
             residue = _community_residue(result.output_path, ov)
             if residue:
                 log.error("session %s verify: %d community cell original(s) survived", sess.id, residue)
                 verify.passed = False
                 verify.map_match_types = sorted(set(verify.map_match_types) | {"PERSON"})
                 verify.total_matches += residue
+        # Parts nobody could read are not "clean". The operator compares them
+        # with the source, or does not release the file.
+        for c in sess.coverage:
+            if c["status"] in NEEDS_DECISION and ("COVERAGE", c["what"]) not in sess.accepted:
+                verify.passed = False
+                verify.findings.append({"id": f"c{len(verify.findings)}", "type": "COVERAGE", "text": c["what"],
+                                        "why": c.get("detail") or "could not be read reliably", "blocking": False})
         sess.scrub_steps[-1]["status"] = "done" if verify.passed else "err"
-        if verify.passed:
+        if verify.passed and not sess.cancelled:
             sess.key_path = save_key_file(
                 session_id=sess.id,
                 original_filename=sess.original_filename,
@@ -445,13 +615,25 @@ def confirm_and_scrub(sess: Session, deselected: Optional[list[str]] = None,
         log.exception("session %s verify failed: %s", sess.id, type(exc).__name__)
         sess.scrub_steps[-1]["status"] = "err"
         cleanup_session_files(sess, remove_output=True)
-        sess.error = f"verification could not run ({type(exc).__name__}): {exc}"
+        sess.error = f"verification could not run ({type(exc).__name__}). Nothing was released."
+        if sess.cancelled:                      # its files vanished because the operator cancelled
+            sess.error = "this file was cancelled"
         return sess
 
     if verify.passed:
+        if not _publish(sess, ready_path, OUTPUT_DIR / out_name, digest):
+            return sess
         sess.scrub_steps.append({"step": "output ready", "status": "done"})
         # Success: the upload (and any conversion dir) has served its purpose.
         cleanup_session_files(sess)
+        _purge_memory(sess)
+    elif verify.state == "REVIEW REQUIRED":
+        # Nothing is released, and the upload stays until the operator has
+        # answered every finding (or cancels, or walks away: expire_abandoned).
+        ready_path.unlink(missing_ok=True)
+        sess.findings = verify.findings
+        sess.detected_at = time.monotonic()
+        sess.scrub_steps.append({"step": f"review needed: {len(verify.findings)} possible value(s) left", "status": "err"})
     else:
         sess.scrub_steps.append({"step": "output blocked - verification failed", "status": "err"})
         # The failed output still contains PII by definition - quarantine it.
@@ -461,6 +643,7 @@ def confirm_and_scrub(sess: Session, deselected: Optional[list[str]] = None,
     # cleanup must already be done when it appears.
     sess.verify_result = {
         "passed": verify.passed,
+        "state": verify.state,
         "map_match_types": verify.map_match_types,
         "warnings": verify.regex_match_types,
         "total_matches": verify.total_matches,
@@ -468,9 +651,50 @@ def confirm_and_scrub(sess: Session, deselected: Optional[list[str]] = None,
 
     log.info(
         "session %s scrub complete: verified=%s out=%s",
-        sess.id, verify.passed, result.output_path.name,
+        sess.id, verify.passed, out_name,
     )
     return sess
+
+
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+_PUBLISH_LOCK = threading.Lock()
+
+
+def _publish(sess: Session, ready: Path, dest: Path, digest: str) -> bool:
+    """Move exactly the verified bytes into the approved folder, in one step.
+    A cancel that got in first wins: then nothing is published."""
+    with _PUBLISH_LOCK:
+        if sess.cancelled or _digest(ready) != digest:
+            for p in (ready, sess.key_path):
+                if p is not None:
+                    p.unlink(missing_ok=True)
+            sess.key_path = None
+            sess.error = "this file was cancelled" if sess.cancelled else "the file changed after it was checked"
+            log.warning("session %s not published: %s", sess.id, "cancelled" if sess.cancelled else "digest mismatch")
+            cleanup_session_files(sess, remove_output=True)
+            return False
+        os.replace(ready, dest)
+        sess.output_path, sess.digest = dest, digest
+    log.info("session %s published: %s bytes=%d", sess.id, dest.name, dest.stat().st_size)
+    return True
+
+
+def released_bytes(sess: Optional[Session]) -> bytes:
+    """The one gate every export goes through: approved folder, verified, and
+    still the same bytes. Raises ReleaseBlocked otherwise."""
+    if sess is None or sess.cancelled or not sess.verify_result or not sess.verify_result.get("passed") \
+            or sess.output_path is None or sess.output_path.parent != OUTPUT_DIR:
+        raise ReleaseBlocked("verification has not passed - nothing to release", code="not_approved")
+    if not sess.output_path.is_file():
+        raise ReleaseBlocked("the output file is gone", code="missing")
+    data = sess.output_path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != sess.digest:
+        log.error("session %s release refused: file changed after verification", sess.id)
+        raise ReleaseBlocked("the file changed after it was checked", code="digest_mismatch")
+    return data
 
 
 def _community_residue(output_path: Path, ov) -> int:
@@ -492,16 +716,6 @@ def _community_residue(output_path: Path, ov) -> int:
     return len(pat.findall(text))
 
 
-def cleanup_upload(sess: Session) -> None:
-    """Delete the temp upload after successful processing."""
-    try:
-        if sess.upload_path.exists() and UPLOADS_DIR in sess.upload_path.parents:
-            sess.upload_path.unlink()
-            log.info("upload deleted: %s", sess.upload_path.name)
-    except OSError as exc:
-        log.warning("upload delete failed: %s", exc)
-
-
 def anonymized_text(sess: Session) -> str:
     """Return the anonymized text from the session output, for on-screen copy/paste.
 
@@ -511,14 +725,10 @@ def anonymized_text(sess: Session) -> str:
     in another app. The file itself is still the authoritative deliverable
     that downstream tools should consume.
     """
-    if sess.output_path is None or not sess.output_path.exists():
-        raise RuntimeError("no output available yet")
-    if sess.verify_result is None or not sess.verify_result.get("passed"):
-        raise RuntimeError("verification has not passed - text view blocked")
+    data = released_bytes(sess)
 
     suffix = sess.output_path.suffix.lower().lstrip(".")
     if suffix in ("txt", "md", "csv", "html", "htm", "rtf"):
-        return sess.output_path.read_text(encoding="utf-8", errors="replace")
+        return data.decode("utf-8", errors="replace")
     # Binary formats - re-extract.
-    from .extractors import extract  # local import to avoid bootstrap cycles
     return extract(sess.output_path).text

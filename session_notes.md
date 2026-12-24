@@ -876,3 +876,32 @@ Eight finders (identity, rules, security, robustness, Doc Anonymizer core, priva
 
 ### Next steps
 1. After the edge-ops branch is merged and Family Graph is upgraded, issue the roster key inside the Family Graph pod, point the [ FAMILY GRAPH ] panel at `http://[box-ip]:30500`, and run one real roster end to end.
+
+---
+
+## Session 009 - 2026-12-24 - Version 2: one core, three ways to run it
+
+### What was built or changed
+- Built the whole of `2026-12-24-docanonymizer-code-review-and-roadmap.md` on branch `claude/dazzling-lovelace-gjjzje`. `docanon/` is the new core. The Mac app, the server and other products all use it.
+- Closed the nine P0 security findings first, then added cases, who-is-who, encrypted storage, the workspace, the server with accounts, optional handoffs, images for arm64 and amd64, and guides.
+- Two independent reviews found 31 problems. All fixed, each with a test.
+- `IMPLEMENTATION-STATUS.md` has the results, commits, limits and commands. `CHANGELOG.md` has what a user notices.
+
+### Decisions / assumptions
+- Lasting choices are in `docs/DECISIONS.md`.
+- Family Graph and models on another machine must use https. This replaces the Session 008 plan to point the panel at `http://[box-ip]:30500`.
+- Codes are 32 characters in cases. The ANONYMIZE tab keeps its 12-character codes so old keys and habits work.
+- When only a name is known and it is on several rows, the app asks. More clicks, no wrong joins.
+- GitHub push is a development switch now.
+
+### Open issues
+- Never run on a real Spark or a GPU.
+- `pillow` CVE-2026-137940 has no fix yet, so one automatic check is red. We do not use the affected part.
+- No outside security review.
+- When the file reader container is down, the message talks about a host name. It fails safely but could be clearer.
+- Not built: direct Google connection, email, zip and HEIC files, single sign-on.
+
+### Next steps
+1. Review and merge the pull request.
+2. Run steps 1 and 7 of `docs/DEPLOY.md` on the Spark with made-up files.
+3. Decide about the pillow item and an outside review before any real file.

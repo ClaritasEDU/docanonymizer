@@ -1,0 +1,17 @@
+# Copy this folder, then set your host name, image digest and model name.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [../../base]
+images:
+  - name: docanon
+    newName: registry.example.internal/docanon
+    newTag: 2.0.0                 # better: digest: sha256:...
+patches:
+  - target: { kind: ConfigMap, name: docanon-service }
+    patch: |-
+      - { op: replace, path: /data/DOCANON_ALLOWED_HOSTS, value: docs.example.internal }
+      - { op: replace, path: /data/DOCANON_MODEL_NAME, value: llama3.2 }
+  - target: { kind: Ingress, name: docanon }
+    patch: |-
+      - { op: replace, path: /spec/tls/0/hosts/0, value: docs.example.internal }
+      - { op: replace, path: /spec/rules/0/host, value: docs.example.internal }

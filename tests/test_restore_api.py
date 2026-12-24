@@ -87,7 +87,7 @@ def test_hand_copied_key_with_spaces_is_usable():
 def test_restore_text_conflicting_keys_409():
     a = _save_key("a_11111111.key.json", {"Jane Smith": f"[PERSON_{JANE}]"})
     b = _save_key("b_22222222.key.json", {"Bob Torres": f"[PERSON_{JANE}]"})
-    r = _client().post("/api/unanonymize/text", json={"text": f"[PERSON_{JANE}]", "keys": [a, b]})
+    r = _client().post("/api/unanonymize/text", json={"text": f"[PERSON_{JANE}]", "keys": [a, b], "approve_multiple": True})
     assert r.status_code == 409
     assert "a_11111111.key.json" in r.get_json()["error"]
 
@@ -102,7 +102,7 @@ def test_restore_file_with_saved_keys_list():
     }, content_type="multipart/form-data")
     assert r.status_code == 200, r.get_json()
     body = r.get_json()
-    assert body["output_filename"] == "answer_restored.md"
+    assert body["download_name"] == "answer_restored.md" and "answer" not in body["output_filename"]
     assert body["text"] == "# Answer\n**Jane Smith** gave most"
     assert body["report"]["restored"] == 1 and body["report"]["residual"] == 0
     assert c.get(body["download_url"]).data == b"# Answer\n**Jane Smith** gave most"
@@ -131,12 +131,12 @@ def test_import_key():
     }, content_type="multipart/form-data")
     assert r.status_code == 200
     name = r.get_json()["imported"]
-    assert name == "from_laptop.key.json" and (KEYS_DIR / name).exists()
+    assert name.startswith("key_") and b"Jane Smith" not in (KEYS_DIR / name).read_bytes()
     # Importing again never overwrites.
     r = c.post("/api/keys/import", data={
         "key": (io.BytesIO(json.dumps(payload).encode()), "from laptop.key.json"),
     }, content_type="multipart/form-data")
-    assert r.get_json()["imported"] == "from_laptop_1.key.json"
+    assert r.get_json()["imported"] != name
     # Junk is refused and not left behind.
     r = c.post("/api/keys/import", data={"key": (io.BytesIO(b"{nope"), "bad.json")},
                content_type="multipart/form-data")
@@ -245,8 +245,10 @@ def test_two_spreadsheets_never_share_an_id():
     body_b = "\n".join(i["text"] for i in fake_b).encode()
     _, _, ra = _run_anonymize(c, io.BytesIO(body_a), "a.txt", fake_a)
     _, _, rb = _run_anonymize(c, io.BytesIO(body_b), "b.txt", fake_b)
-    ka = json.loads((KEYS_DIR / ra["key_filename"]).read_text())
-    kb = json.loads((KEYS_DIR / rb["key_filename"]).read_text())
+    from app.key_files import load_key_file
+    ka = load_key_file(KEYS_DIR / ra["key_filename"])
+    from app.key_files import load_key_file
+    kb = load_key_file(KEYS_DIR / rb["key_filename"])
     assert ka["id_format"] == kb["id_format"] == "hex12"
     assert not set(ka["entity_registry"]) & set(kb["entity_registry"])
     assert len(ka["entity_registry"]) == len(kb["entity_registry"]) == 40
