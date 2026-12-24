@@ -1,0 +1,4 @@
+# Looked at one by one on 2026-12-24: made-up keys in tests, from commits already on main.
+baa41810495d78a8b18a115bb5eedc2cba936c1f:tests/test_community_review_fixes.py:generic-api-key:156
+0105f3c94a2d1f834cf4528d25e3be167ffc71fc:tests/test_community.py:generic-api-key:30
+0105f3c94a2d1f834cf4528d25e3be167ffc71fc:tests/test_community.py:generic-api-key:218

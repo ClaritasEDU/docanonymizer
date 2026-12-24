@@ -106,7 +106,7 @@ def _csv_make_safe(path: Path) -> None:
     import io
 
     from docanon.formats.write import csv_safe
-    text = path.read_text(encoding="utf-8", newline="")
+    text = path.read_bytes().decode("utf-8")
     rows = list(csv.reader(io.StringIO(text, newline="")))
     if any(csv_safe(c) != c for r in rows for c in r):
         buf = io.StringIO(newline="")

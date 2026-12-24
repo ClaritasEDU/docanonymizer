@@ -6,7 +6,7 @@ Version 2.0.0, 2026-12-24. Everything below was measured on made-up data in a cl
 
 The roadmap is built and tested in all three forms: Mac app, private server, and library for another product. It is ready for your review. It is **not yet cleared for real files**. Four things stand between here and there:
 
-1. **It has never run on a real DGX Spark or a GPU.** The arm64 image was built and tested, but on an emulated processor.
+1. **It has never run on a real DGX Spark or a GPU.** The arm64 image was tested on an ordinary Arm machine.
 2. **One known security hole in a package has no fix yet.** See "Open security item".
 3. **No outside person has reviewed the security.** Two AI reviewers did, separately from the work, and found 31 problems. All are fixed, but that is not the same thing.
 4. **You have not approved a go-live.** That is yours to decide.
@@ -56,10 +56,11 @@ The commit that adds this file comes after these.
 
 | Check | Result |
 |---|---|
-| Automated tests | **520 passed, 0 failed, 0 skipped** |
+| Automated tests, Python 3.11 and 3.13 | **525 passed, 0 failed, 0 skipped** |
+| Same tests on GitHub's own machines | See the pull request. Two are skipped there, the browser walkthrough and one network check, because those machines lack what they need |
 | Browser walkthrough of the workspace | Passed |
 | amd64 image, locked down with no network | 5 of 5 file kinds, 0.3 to 1.4 s each |
-| arm64 image, same, emulated | 5 of 5 file kinds |
+| arm64 image, same | 5 of 5 file kinds, emulated and on a real Arm machine at GitHub |
 | Whole stack over HTTPS: clean, approve, restore | Passed for xlsx, docx to pdf, pdf to docx |
 | Backup, wipe, restore into an empty store | Passed with the documented commands. 19 records |
 | Change of vault key | Passed, and the stack still worked after |
@@ -90,15 +91,16 @@ K3s ran inside a container, with one low-level workaround that belongs to that t
 
 Twelve small made-up files with 60 values to hide and 20 to leave alone. Run it yourself with `python -m benchmarks.run`. **It compares versions. It does not predict what a real file would lose**, and I tuned the rules after seeing misses on these same files.
 
-| | Rules only, no model |
-|---|---|
-| Hidden values found on the first pass | 60 of 60 |
-| Ordinary values masked by mistake | 0 of 20 |
-| Same-name rows joined correctly | 3 of 3, no wrong joins |
-| 5,000-row sheet | read in 1.8 s, written and checked in 14.6 s |
-| Memory at most | 165 MB |
+| | Rules only, no model | With llama3.2 (3B), no GPU |
+|---|---|---|
+| Hidden values found on the first pass | 60 of 60 | 60 of 60 |
+| Ordinary values masked by mistake | 0 of 20 | 4 of 20 |
+| Same-name rows joined correctly | 3 of 3, no wrong joins | 3 of 3, no wrong joins |
+| Time per small file | under 1 s | 8 to 61 s |
+| Big sheet | 5,000 rows read in 1.8 s, written and checked in 14.6 s | 20 rows read in 7.7 min |
+| Memory of the app at most | 165 MB | 78 MB |
 
-A run with a real model has not finished, so there are no numbers for it here. The build machine has no GPU and the small model takes minutes per page on it. Tests use a stand-in model. **Run this benchmark on the Spark before real files.**
+The small model hides more than it should, and you can undo that in the review. It also repeats itself on some pages, and without a GPU that costs minutes. The app cuts such answers off. **Run this on the Spark with the model you mean to use before real files.**
 
 ## Tests that changed on purpose
 

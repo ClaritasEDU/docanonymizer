@@ -36,7 +36,7 @@ def rebuild(staged: Path, final: Path) -> list[dict]:
                  " ".join(f"{c['what'].replace(' ', '_')}={c['status']}:{c['count']}" for c in inv) or "-")
         return inv
     if kind == "csv":
-        text = staged.read_text(encoding="utf-8", newline="")
+        text = staged.read_bytes().decode("utf-8")
         rows = list(csv.reader(io.StringIO(text, newline="")))
         buf = io.StringIO(newline="")
         w = csv.writer(buf)
